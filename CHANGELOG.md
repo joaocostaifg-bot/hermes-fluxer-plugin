@@ -10,6 +10,18 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+### Added
+
+- `/new` and `/model` open their own thread per invocation, keyed on the command's own anchor: the command reply lands in a thread of its own and follow-ups continue that fresh session, instead of folding into the channel's long-lived session. Control commands (`/stop`, `/title`, `/help`, goal controls) keep their channel semantics.
+
+### Fixed
+
+- A reply reference that Fluxer rejects as pointing at a system message (`400 CANNOT_REPLY_TO_SYSTEM_MESSAGE` — a thread starter or a slash-command invocation) is now dropped and the send retried in the same container, exactly like an unknown `404` reference, instead of exhausting both delivery retries and silently dropping the reply.
+
+### Verification
+
+- New regression tests cover both reference rejections on the text path (delivery continues in the same thread, retry bounded) and the new container-starting command routing (`/new`, `/model`, `/model <name>` open their own thread; `/title` keeps the channel).
+
 ## [0.6.0] - 2026-11-03
 
 ### Added

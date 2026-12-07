@@ -521,16 +521,46 @@ async def test_a_thread_a_human_created_never_enters_the_active_index():
 
 @pytest.mark.asyncio
 async def test_other_parent_commands_keep_the_channel_session():
-    """Only /stop addresses a running turn; /new must not land in someone's thread."""
+    """Control commands keep the channel session.
+
+    Only /stop addresses a running turn; /title must not land in someone's
+    thread and keeps the channel semantics it documents.
+    """
     adapter = _adapter()
     adapter._remember_thread_id({"id": ANCHOR}, PARENT)
     adapter._active_auto_threads[(PARENT, USER)] = {ANCHOR: 1}
 
     chat_id, chat_type, _parent, _pending = await adapter._resolve_thread_source(
-        _stop_message(content="/new"), PARENT, "channel"
+        _stop_message(content="/title renamed"), PARENT, "channel"
     )
 
     assert (chat_id, chat_type) == (PARENT, "channel")
+
+
+@pytest.mark.asyncio
+async def test_a_session_starting_command_opens_its_own_thread():
+    """``/new`` and ``/model`` each start a session of their own.
+
+    The command's reply lands in a thread keyed on the command's own anchor --
+    the same contract an ordinary message follows -- instead of folding into
+    the channel's long-lived session. The channel's session is untouched, and
+    no /stop retarget happens: a starting command is not addressing a turn.
+    """
+    for content in ("/new", "/model", "/model glm-5.4"):
+        adapter = _adapter()
+        adapter._remember_thread_id({"id": ANCHOR}, PARENT)
+        adapter._active_auto_threads[(PARENT, USER)] = {ANCHOR: 1}
+
+        chat_id, chat_type, parent, pending = await adapter._resolve_thread_source(
+            _stop_message(content=content), PARENT, "channel"
+        )
+
+        assert (chat_id, chat_type) == ("cmd-1", "thread"), content
+        assert parent == PARENT
+        assert pending == PARENT
+        # The command never registers as a no-thread anchor: its typing
+        # indicator and reply follow the turn into the new thread.
+        assert (PARENT, "cmd-1") not in adapter._no_thread_anchors
 
 
 @pytest.mark.asyncio

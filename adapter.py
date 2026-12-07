@@ -777,6 +777,15 @@ _GOAL_CONTROL_WORDS = frozenset({
 # then one continuation turn after another, so its container has to be chosen once,
 # at the command, and then reused by every turn of the series.
 _SESSION_STARTING_COMMANDS = frozenset({"goal"})
+# Commands that START a fresh session of their own: each invocation owns the
+# container it opens, keyed on its own anchor message exactly like an ordinary
+# message (and a ``/goal`` kickoff). The user-facing effect: ``/new`` and
+# ``/model`` each open their own thread -- the reply lands there and follow-ups
+# in that thread continue that fresh session -- instead of folding into the
+# channel's long-lived session. Control commands (``/stop``, ``/title``,
+# ``/help``, goal controls) deliberately keep the channel: they address the
+# session they are typed into, which a fresh anchor would hide.
+_CONTAINER_STARTING_COMMANDS = frozenset({"new", "model"})
 # Goal-control verbs that END the goal, so the container link goes with it.
 _GOAL_ENDING_WORDS = frozenset({"clear", "stop", "done"})
 
@@ -3731,6 +3740,17 @@ class FluxerAdapter(BasePlatformAdapter):
             active_thread = self._command_targets_active_thread(data, channel_id)
             if active_thread:
                 return active_thread, "thread", str(channel_id), None
+            # A session-starting command opens its own container on its own anchor,
+            # so the command's reply lands in a thread of its own and the fresh
+            # session it keys is that thread's -- the same contract an ordinary
+            # message and a /goal kickoff already follow.
+            if _command_name_and_args(str(data.get("content") or ""))[0] in _CONTAINER_STARTING_COMMANDS:
+                anchor = str(data.get("id") or "").strip()
+                if not anchor:
+                    return channel_id, chat_type, None, None
+                if len(self._threads_pending) > self._threads_by_anchor_max:
+                    self._threads_pending.pop(next(iter(self._threads_pending)), None)
+                return anchor, "thread", str(channel_id), str(channel_id)
             anchor = str(data.get("id") or "").strip()
             if anchor:
                 self._remember_no_thread_anchor(channel_id, anchor)
