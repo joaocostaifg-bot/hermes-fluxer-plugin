@@ -237,6 +237,48 @@ Install elkimek/hermes-fluxer-plugin into my Hermes setup. Read INSTALL_FOR_AGEN
 
 ## Configuration reference
 
+### Optional agent read tools
+
+The `fluxer` toolset adds four read-only tools: `flux_recall` (recent channel messages),
+`flux_search` (channel message search), `flux_members` (home-guild members), and
+`flux_audit` (recent home-guild audit entries). If you use an explicit
+`platform_toolsets.fluxer` list, append `fluxer` without replacing existing
+entries. Default/full toolsets may expose configured plugin readers
+automatically; verify the effective tool surface on your host. Do not enable
+shell, Discord, or other unrelated toolsets just to enable these readers.
+
+Credentials and policy come from the active profile's `FLUXER_*` secret scope;
+tools do not fall back to another profile's adapter or load credentials from
+`platforms.fluxer.extra`. Extra-only configurations remain unsupported for these
+tools. Keep the bot token and read policy in the same profile scope.
+
+The default policy permits **bot-visible channels in the home guild**, not every
+channel the bot can see. Set `FLUXER_HOME_GUILD_ID`, or let the tools derive it
+from `FLUXER_HOME_CHANNEL`. The effective target (including a default channel)
+must resolve into that guild; DMs and unresolved guilds are refused. Guild
+membership is checked afresh for each read. `FLUXER_TOOL_SCOPE=global` is an
+explicit operator opt-in that permits reads beyond the home guild, including
+DMs the bot can access. Members and audit tools always use the home guild.
+
+These tools act with the **bot's** permissions, not the requesting user's Fluxer
+permissions. Only give this toolset to trusted agent users. The adapter's user,
+mention, and allowed-response-channel gates still govern inbound activation;
+`FLUXER_ALLOWED_CHANNELS` is not a per-user read ACL. Home-guild scope does not
+prevent an authorized user from reading another bot-visible channel in that guild.
+
+Recall supports `before` for older messages. All four tools return one limited
+page, not an exhaustive export. Message text and line breaks, embeds, attachment
+details, and audit changes are retained up to a 48,000-character total output
+budget; omissions are marked. Reduce `limit` or narrow the query/range when
+output is truncated. Search accepts 1–1024 characters and up to 25 hits, and
+reports an indexing delay as retryable rather than as no matches. Search needs
+an instance search backend; audit reads need the bot's audit-log permission.
+Neither feature is certified solely by a connected Gateway.
+
+API responses are limited to 16 MiB and authenticated requests never follow
+redirects. Configure the final HTTP(S) API root directly; use HTTPS except for
+deliberate local/self-hosted HTTP deployments.
+
 ### Required
 
 | Env var | Meaning |
@@ -302,14 +344,11 @@ By default Hermes should not jump into every group conversation. Useful knobs:
 | `FLUXER_FREE_RESPONSE_CHANNELS` | empty | Channels where Hermes may respond without a mention. |
 | `FLUXER_REPLY_TO_MODE` | `first` | Where the reply reference goes: `off`, `first` (first split chunk only), or `all` (every chunk). Defaults to the shared `PlatformConfig.reply_to_mode`, matching the Discord adapter; set it here to override per install. |
 | `FLUXER_THREAD_REPLIES` | `false` | Post replies in a thread started from the triggering message, in every channel. |
-| `FLUXER_THREAD_SESSIONS` | `true` | Start a fresh agent session for every channel mention: the thread is created the moment the trigger message is accepted, and the turn runs on that thread's own session. Follow-ups in the thread continue it. Set `false` to restore one shared, long-lived channel session per channel and user. |
 | `FLUXER_THREAD_REPLY_CHANNELS` | empty | Channel IDs where replies are posted in a thread started from the triggering message; other channels keep their normal behavior. |
 | `FLUXER_MENTION_PATTERNS` | empty | Extra comma-separated regexes that count as bot mentions/direct address patterns. |
 | `FLUXER_HOME_GUILD_ID` / `FLUXER_HOME_GUILDS` | empty | One or more trusted guild/community IDs used with `FLUXER_AUTO_FREE_RESPONSE_HOME_GUILD`. |
 
 Automatic threads follow the gateway turn that is actually executing, including progress, final replies and trailing attachments. Concurrent participants in one channel keep separate anchors. Standalone or scheduled sends without a gateway turn must supply `reply_to` or `metadata.reply_to_message_id` to start an automatic thread; otherwise they stay in the named channel rather than guessing from someone else's latest message. An explicit `metadata.thread_id` still takes precedence.
-
-With `FLUXER_THREAD_SESSIONS` enabled (the default), automatic threads become session boundaries as well: the thread is created at message ingest — before the gateway resolves the session — and the turn is dispatched on the thread's own id. Every mention in a channel therefore starts a fresh conversation, later messages inside that thread continue it, and the auto-generated session title names that thread instead of a channel-wide one. Each thread is shared across participants, matching normal thread semantics. If thread creation fails at ingest, the turn falls back to the shared channel session, where the send-time automatic thread still applies. Reply references to the thread's anchor message are suppressed: a thread created from a message renders that message as the thread's system starter, and replying to a system message is rejected by the platform.
 
 Thread titles use a read-only store bound to the routed or owning Hermes profile. If that profile or its title store cannot be resolved, the thread keeps its message-derived placeholder instead of reading another profile's titles.
 

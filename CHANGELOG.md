@@ -10,21 +10,40 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-03
+
 ### Added
 
-- Voice loop hermes TTS provider (`FLUXER_VOICE_TTS_PROVIDER` / `voice.tts_provider`): the realtime voice room can now speak its replies with Hermes's configured TTS engine (for example local piper) instead of xAI Realtime. With `tts_provider: hermes`, every reply the loop already holds as text — full Hermes brain answers, auto-escalated turns, and stop or brain-mode acknowledgements in any brain mode — is synthesized through Hermes's own `text_to_speech_tool` (run off the event loop, since the tool blocks) into a temp WAV, published to the room, and cleaned up afterwards; a synthesis or publish failure is logged with full turn diagnostics and the loop keeps listening, matching the per-turn failure style of the rest of the loop. `xai` stays the default and behaves exactly as before when the variable is unset, and fast-path turns whose answer xAI Realtime generates itself still run through xAI Realtime end-to-end. The tradeoff is non-streaming audio: a hermes reply only starts speaking after the full synthesis finishes. The spoken audio itself needs no xAI key, and with the hermes brain configured the voice loop no longer requires `XAI_API_KEY` at startup.
-- Thread sessions (on by default, `FLUXER_THREAD_SESSIONS` / `thread_sessions`): a channel mention now starts its own conversation. The thread is created the moment the trigger message is accepted — before the session is resolved — and the turn runs on that thread's own session, so every `@bot` mention in a channel opens a fresh thread with a fresh session, later messages in the thread continue that session, and the auto-generated title names that thread. Previously all turns in a channel shared one long-lived session, so every thread inherited the same (stale) channel title. Disabling the flag restores the shared channel-session behavior; a failed ingest-time creation falls back to it automatically.
+- Rich message cards for outbound messages and edits, with a text fallback on servers that do not support embeds.
+- Four read-only tools for channel history, message search, guild members and audit logs. Reads use the active profile's credentials and stay inside its home guild by default.
+- Tappable numbered reactions for choice prompts, with the answer routed back to the correct conversation.
+- Automatic membership for the person receiving a bot-owned thread reply, so the reply is easier to find. An unavailable membership route does not hold the reply back for minutes.
+- Optional Kokoro speech output, local-only transcription safeguards, voice catch-up after reconnect, and LiveKit E2EE configuration support.
 
 ### Fixed
 
-- Replies to a brand-new ingest-created thread no longer fail with `CANNOT_REPLY_TO_SYSTEM_MESSAGE` (which surfaced as duplicate "Recovered reply" notices). A thread created from a message renders that message as the thread's system starter, and the platform rejects reply references to system messages, so the reply reference to the trigger is now suppressed while ordinary in-thread reply references are kept.
-- A lost ingest-thread create race no longer drops the turn into the shared channel session. When a second adapter process runs alongside the gateway (the voice auto-join supervisor ingests the same MESSAGE_CREATE events), both race to create the mention's thread and the loser used to treat `THREAD_ALREADY_CREATED_FOR_MESSAGE` as a generic failure, silently falling back to the parent channel — so the session, the reply, and the auto-title all landed in the channel instead of the thread. Both thread-start paths (ingest-time and send-time) now detect that specific error, recover the winner's thread via the anchor message's embedded `thread` object, and adopt it with full bookkeeping (anchor cache, parent mapping, mentioned-thread memory, title scheduling). The voice auto-join supervisor additionally sets `thread_sessions: false` on its own adapter, since it only needs VOICE_STATE_UPDATE and should never race the gateway at all. Regression test simulates the race end-to-end for both paths, including the non-race failure fallback.
+- Replies and attachments stay in their intended conversation when references become stale, a thread already exists, or several people talk at once. A genuinely deleted automatic thread still has a safe parent-channel fallback.
+- Thread titles, typing indicators, progress, approval prompts, `/title`, `/stop` and goal controls follow the correct participant and session. Human thread names and explicit destinations are respected.
+- Cancelling an optional membership request no longer abandons the new thread's pending title update.
+- Optional choice reactions and prompt cleanup have a short shared deadline, so rate limits cannot hold replies or resolved approvals up for minutes. Typed answers remain available.
+- Dead receive listeners and heartbeat failures trigger recovery instead of silently leaving Fluxer deaf. Connection replacement and shutdown clean up old tasks and sockets.
+- Scheduled notifications and bare-platform sends accept Hermes' structured YAML home-channel settings.
+- Read tools no longer silently discard longer answers. Scope checks, redirect handling, bounded responses and diagnostics protect profile boundaries and private data.
+- Explicit empty-embed edits remove old cards. If a server refuses the clear, the edit reports failure instead of silently claiming success; failure diagnostics omit private request details.
+- Voice cancellation closes stalled speech requests; slow playback does not drop audio. Explicit local transcription never silently uploads audio to a cloud provider, and installed wheels include the voice sidecars.
 
 ### Verification
 
-- The hermes TTS provider change is syntax-checked (`py_compile` over the voice loop and the adapter) and deliberately leaves the default `xai` path untouched; the live voice loop was not run for this entry. The YAML knob is bridged to the child process env alongside the other voice settings.
-- Regression tests cover ingest-time thread creation and naming, anchor reuse without double creation, fallback on creation failure, thread-targeted sends never spawning a nested thread, and reply-reference suppression for the thread anchor (in-turn and via the anchor cache) while normal references are kept.
-- Thread-session behavior verified live on a self-hosted Fluxer deployment: a channel mention opens its own thread and delivers cleanly (no recovery notice), in-thread follow-ups continue that thread's session, and each thread carries its own auto-generated session title; delivery logs show no failures after the fix.
+- Supported Python and actual Hermes-host suites cover the combined release, including concurrent turns, every embed/reference/thread fallback order, profile authorization, real loopback WebSocket/HTTP cleanup, and built-wheel imports.
+- Live checks cover text and attachment delivery, human-origin tool progress and replies, provider message/thread actions, and human-confirmed audible voice replies.
+
+### Compatibility notes
+
+- Threads and voice remain opt-in. If you use an explicit platform toolset list, append `fluxer` without replacing existing entries; default/full toolsets may expose configured plugin readers automatically. Their authority is the bot's configured guild access, not the requesting user's individual permissions. Search indexing, audit access and server-side features depend on the deployment.
+- Voice remains experimental: basic capture and audible replies passed live acceptance, but clean recovery after interruption is not certified. The validation room did not issue an E2EE key; E2EE is source/SDK tested, not live-certified or a promise of secrecy from the signalling server. Keep auto-join disabled until your own room's acceptance succeeds.
+- Removing choice reactions after typed answers or timeouts depends on the Hermes host's retirement callback. Retired reaction answers are rejected even on older hosts.
+
+Thanks to @gwyntel-git, @xanoryx, @andrew-manger and @FMB128 for the contributions.
 
 ## [0.5.1] - 2026-10-13
 

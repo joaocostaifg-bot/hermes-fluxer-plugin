@@ -24,7 +24,7 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional
 from urllib.parse import quote, urljoin, urlparse
 
 from gateway.config import Platform, PlatformConfig
@@ -84,11 +84,26 @@ _DEFAULT_BASE_URL = "https://api.fluxer.app/v1"
 _GATEWAY_VERSION = 1
 _VOICE_STATE_UPDATE_OPCODE = 4
 _VOICE_MESSAGE_FLAG = 1 << 13
+
+# Reaction-answerable decisions: choice prompts expose 1-4 keycap reactions, and a keycap
+# reaction on any bot message in a DM is forwarded to the agent as a synthetic user message.
+_CLARIFY_REACTION_EMOJIS = tuple(f"{digit}\ufe0f\u20e3" for digit in "1234")
+_REACTION_ANSWER_DIGITS = {f"{digit}\u20e3": digit for digit in "1234"}
+_REACTION_FORWARD_DEDUPE_SECONDS = 600.0
+
 _RECONNECT_BASE_DELAY = 2.0
 _RECONNECT_MAX_DELAY = 60.0
 _HEARTBEAT_ACK_TIMEOUT_FACTOR = 2.5
+# How often to confirm the receive path is still alive while connected. A dead
+# listener used to go unnoticed indefinitely, so this trades one cheap task-state
+# check every interval for a bounded worst case on silent disconnects.
+_GATEWAY_WATCHDOG_INTERVAL_SECONDS = 60.0
 _REST_RATE_LIMIT_MAX_ATTEMPTS = 3
 _REST_RATE_LIMIT_MAX_DELAY = 60.0
+_THREAD_MEMBER_ADD_TIMEOUT_SECONDS = 2.0
+# One budget for an entire optional affordance/retirement batch, including REST
+# retries. Explicit react/unreact actions retain the normal request contract.
+_OPTIONAL_UI_TIMEOUT_SECONDS = 2.0
 _PRESENCE_STATUSES = frozenset({"online", "idle", "dnd", "invisible", "offline"})
 _DEFAULT_PRESENCE_STATUS = "online"
 _DEFAULT_BACKLOG_LIMIT = 25
@@ -141,34 +156,7 @@ def _fluxer_env(name: str, default: Any = None) -> Any:
         return os.getenv(name, default)
 
 
-def _profile_scope_for_plugin_dir(plugin_root: Optional[Path]) -> Optional[Mapping[str, Any]]:
-    """Build the owning profile's secret scope from this plugin copy's location.
-
-    Multiplexed gateways install a profile's secrets only inside that profile's
-    turns; the voice supervisor starts at connect time, outside any scope. The
-    plugin copy itself identifies the profile: ``<home>/plugins/<name>`` for the
-    default profile or ``<home>/profiles/<name>/plugins/<name>`` for a secondary
-    one — so the scope is exact-profile and can never cross profiles.
-    """
-    try:
-        root = (plugin_root or Path(__file__).resolve().parent).resolve()
-        for ancestor in root.parents:
-            if ancestor.name == "plugins":
-                home = ancestor.parent
-                break
-        else:
-            return None
-        if not (home / "config.yaml").exists():
-            return None
-        from agent.secret_scope import build_profile_secret_scope
-
-        return build_profile_secret_scope(home)
-    except Exception:
-        logger.warning("Fluxer voice child: failed to build profile secret scope from %s", plugin_root, exc_info=True)
-        return None
-
-
-def _voice_child_process_env(plugin_root: Optional[Path] = None) -> dict[str, str]:
+def _voice_child_process_env() -> dict[str, str]:
     """Build the trusted voice sidecar env without cross-profile secrets."""
     try:
         from agent.secret_scope import current_secret_scope, is_multiplex_active
@@ -178,8 +166,6 @@ def _voice_child_process_env(plugin_root: Optional[Path] = None) -> dict[str, st
     else:
         multiplexed = bool(is_multiplex_active())
         scope = current_secret_scope() if multiplexed else None
-    if multiplexed and scope is None:
-        scope = _profile_scope_for_plugin_dir(plugin_root)
     if multiplexed and scope is None:
         raise RuntimeError("Fluxer voice child environment requires an active Hermes profile scope")
 
@@ -278,6 +264,7 @@ def _build_identify_payload(
                 "os": "linux",
                 "browser": "hermes",
                 "device": "hermes",
+                "e2ee_capable": True,
             },
             "presence": {
                 "status": _coerce_presence_status(presence_status),
@@ -351,6 +338,7 @@ def _sanitize_voice_server_update(data: Dict[str, Any], *, matched_pending_join:
         "connection_id": data.get("connection_id"),
         "endpoint": data.get("endpoint"),
         "has_token": bool(data.get("token")),
+        "has_e2ee_key": bool(data.get("e2ee_key")),
         "matched_pending_join": matched_pending_join,
     }
 
@@ -622,6 +610,11 @@ _TITLE_RENAME_POLL_INTERVAL = 3.0
 _TITLE_RENAME_WINDOW_SECONDS = 180.0
 _TITLE_RENAME_MAX_PENDING = 64
 
+# Fluxer expires a typing indicator after a few seconds, so the loop refreshes on
+# this interval. Every refresh re-resolves the container: a turn can move into a
+# thread it opens mid-flight, and the indicator has to move with it.
+_TYPING_REFRESH_SECONDS = 8.0
+
 # Adapters that are currently connected, so the process-wide plugin hooks can find
 # the instance that owns a chat.
 _LIVE_ADAPTERS: "weakref.WeakSet[FluxerAdapter]" = weakref.WeakSet()
@@ -668,20 +661,36 @@ def _open_session_store(home: Optional[Path] = None) -> Optional[Any]:
         return None
 
 
-def _is_thread_already_created_error(exc: BaseException) -> bool:
-    """True when ``exc`` means another actor already opened this anchor's thread.
+def _is_unknown_message_error(exc: BaseException) -> bool:
+    """True when Fluxer rejected the outbound message as unknown.
 
-    Two adapter processes can legitimately race to start the same thread: the
-    gateway and the voice auto-join supervisor both ingest mentions, and only
-    one create wins. The loser must adopt the winner's thread rather than
-    silently dropping the turn back to the parent channel.
+    Fluxer answers a ``message_reference`` that points at a message it cannot see
+    (a stale anchor, or one that lives in another container) with
+    ``404 UNKNOWN_MESSAGE``. That names the reference, not the channel or thread
+    the request was sent to, so the caller retries in the SAME container without
+    the reference instead of abandoning the delivery target.
     """
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
-    if status != 400:
-        return False
     body = str(getattr(response, "text", "") or "").lower()
-    return "thread_already_created_for_message" in body
+    return status == 404 and ("unknown message" in body or "unknown_message" in body)
+
+
+def _is_body_rejection(exc: BaseException) -> bool:
+    """True for an explicit 400/422: the body was refused, the request may be
+    retried in reduced form. Transient failures (429/5xx/timeouts) never
+    qualify — retrying those could double-post an already delivered message."""
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) in (400, 422)
+
+
+def _body_mentions(exc: BaseException, word: str):
+    """Whether the 4xx response body names ``word``; None when unreadable."""
+    response = getattr(exc, "response", None)
+    try:
+        return word in (response.text or "").lower()
+    except Exception:
+        return None
 
 
 def _is_missing_channel_error(exc: BaseException) -> bool:
@@ -691,6 +700,13 @@ def _is_missing_channel_error(exc: BaseException) -> bool:
     thread has to be abandoned rather than failing the send. The status is read
     off the httpx error the REST helpers raise; any other failure is a real
     delivery problem and must not be silently redirected to the parent channel.
+
+    A 404 is deliberately NOT classified by body here: Fluxer answers a stale
+    ``message_reference`` with 404 ``UNKNOWN_MESSAGE`` and, because a thread's id
+    is its anchor message's id, a genuinely deleted thread can answer the same
+    way. Callers must therefore retry the reference first (see
+    :func:`_is_unknown_message_error` and ``send``); this predicate only decides
+    whether a *remaining* failure means the container is gone.
     """
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
@@ -700,6 +716,139 @@ def _is_missing_channel_error(exc: BaseException) -> bool:
         body = str(getattr(response, "text", "") or "").lower()
         return "unknown channel" in body or "unknown thread" in body
     return False
+
+
+def _is_text_command(text: str) -> bool:
+    """True when ``text`` is a gateway command typed as a plain message.
+
+    Fluxer registers no native application commands, so ``/new``, ``/help``,
+    ``/stop`` and ``/title`` arrive as ordinary text and the adapter's own
+    admission gate decides whether the command pipeline ever sees them. A leading
+    slash is how the host's ``MessageEvent.is_command()`` reads a command, and
+    this mirrors its two extra rules: a ``@botname`` suffix is allowed, and a name
+    containing ``/`` is not a command at all (a pasted path stays ordinary text).
+
+    A command addresses the turn already running in its chat, so the thread
+    resolver keys it on the channel rather than opening a thread on the command's
+    own message id -- a thread with no session behind it.
+    """
+    stripped = str(text or "").lstrip()
+    if not stripped.startswith("/"):
+        return False
+    name = stripped.split(maxsplit=1)[0][1:].split("@", 1)[0]
+    return bool(name) and "/" not in name
+
+
+# Verbs that CONTROL an existing goal instead of starting one; mirrors
+# ``hermes_cli.goal_command.is_goal_control`` (the ``_EXACT_HANDLERS`` keys plus the
+# ``wait``/``gate`` prefixes). The plugin has to import standalone -- the host CLI is
+# not on the standalone test path -- so the grammar is duplicated here and pinned by
+# ``tests/test_fluxer_thread_id_space.py``.
+_GOAL_CONTROL_WORDS = frozenset({
+    "", "status", "show", "pause", "resume", "clear", "stop", "done", "unwait",
+    "wait", "gate",
+})
+# Commands that START a session of their own. ``/goal`` enqueues a kickoff turn and
+# then one continuation turn after another, so its container has to be chosen once,
+# at the command, and then reused by every turn of the series.
+_SESSION_STARTING_COMMANDS = frozenset({"goal"})
+# Goal-control verbs that END the goal, so the container link goes with it.
+_GOAL_ENDING_WORDS = frozenset({"clear", "stop", "done"})
+
+
+def _command_name_and_args(text: str) -> tuple[str, str]:
+    """``(name, args)`` of a gateway command typed as text, else ``("", "")``."""
+    stripped = str(text or "").lstrip()
+    if not _is_text_command(stripped):
+        return "", ""
+    parts = stripped.split(maxsplit=1)
+    head, rest = parts[0], parts[1] if len(parts) > 1 else ""
+    return head[1:].split("@", 1)[0].lower(), rest.strip()
+
+
+def _starts_own_session(text: str) -> bool:
+    """True when ``text`` is a command whose kickoff OWNS its container.
+
+    ``/goal fix the watcher`` starts an autonomous loop: the kickoff turn and every
+    continuation after it belong in ONE container, so the command is keyed on its
+    own anchor message exactly like an ordinary message. Fluxer gives the thread
+    that anchor's id, which is what makes the thread the session's container
+    instead of a place the first burst merely happens to land.
+
+    A goal CONTROL command (``/goal status``, ``/goal pause``, ``/goal gate list``)
+    is deliberately not in this set: it addresses a goal that already exists, so
+    keying it on a fresh anchor would create a session with no goal behind it.
+    """
+    name, args = _command_name_and_args(text)
+    if name not in _SESSION_STARTING_COMMANDS:
+        return False
+    lower = args.lower()
+    # Exact verbs are controls, not any objective whose first word happens to
+    # match one. The host treats `/goal clear stale tasks` as a NEW objective.
+    return lower not in _GOAL_CONTROL_WORDS and not lower.startswith(("wait ", "gate "))
+
+
+def _addresses_active_goal(text: str) -> bool:
+    """True when ``text`` controls the goal that is already running.
+
+    Those commands act on the session the goal lives in, which after a threaded
+    kickoff is the goal's THREAD, not the channel the operator happens to be typing
+    in -- the same reach problem ``/stop`` has. ``/subgoal`` modifies the running
+    goal too, so it belongs here.
+    """
+    name, _args = _command_name_and_args(text)
+    if name == "subgoal":
+        return True
+    return name in _SESSION_STARTING_COMMANDS and not _starts_own_session(text)
+
+
+def _author_id_from_data(data: Dict[str, Any]) -> str:
+    """The sender's id from a raw Fluxer message payload, or ``""`` when absent."""
+    payload = data or {}
+    author = payload.get("author") or payload.get("user") or {}
+    return str(
+        author.get("id") if isinstance(author, Mapping) else ""
+    ).strip() or str(payload.get("author_id") or "").strip()
+
+
+def _goal_control_ends_goal(text: str) -> bool:
+    """True for the goal-control forms that END the goal rather than re-aim it."""
+    name, args = _command_name_and_args(text)
+    if name not in _SESSION_STARTING_COMMANDS or _starts_own_session(text):
+        return False
+    return args.lower() in _GOAL_ENDING_WORDS
+
+
+def _thread_id_from_session_key(session_key: Optional[str], platform: str) -> Optional[str]:
+    """The thread container a session key is bound to, or ``None``.
+
+    A thread-keyed session names its container in the ``chat_id`` slot
+    (``<ns>:<platform>:thread:<thread-id>[:<user>]``), so an operation that has only
+    the session key -- an approval prompt, a confirmation -- can still find the
+    thread the waiting turn lives in. Anything that is not a thread-keyed key for
+    this platform (a channel session, another platform) yields ``None``.
+    """
+    parts = str(session_key or "").split(":")
+    # <ns>:<platform>:<chat_type>:<chat_id>[:<user>]  (ns is always two slots)
+    if len(parts) < 5 or parts[2] != str(platform) or parts[3] != "thread":
+        return None
+    return parts[4] or None
+
+
+def _thread_already_exists_for_message(exc: BaseException) -> bool:
+    """True when Fluxer refused a thread start because the message already has one.
+
+    Fluxer anchors a thread to the message it was started from and the thread
+    carries that message's id, so this refusal *names* the existing thread. The
+    adapter's anchor map lives in memory only -- a restart, an evicted entry, or a
+    start that raced another send all reach here -- and reading the refusal as
+    "no thread" demotes the whole turn to the parent channel even though the
+    thread is already there.
+    """
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 400:
+        return False
+    return "thread_already_created_for_message" in str(getattr(response, "text", "") or "").lower()
 
 
 def _coerce_reply_to_mode(value: Any, default: str = _DEFAULT_REPLY_TO_MODE) -> str:
@@ -781,20 +930,7 @@ class FluxerVoiceSupervisorProcess:
         return [python, str(self.plugin_root / "scripts" / "fluxer_voice_auto_join.py")]
 
     def _child_env(self) -> Dict[str, str]:
-        env = _voice_child_process_env(self.plugin_root)
-        # The child runs this same interpreter WITHOUT hermes_bootstrap, so it
-        # misses the managed-dependency site-packages the gateway process got
-        # (ruamel & friends). Re-add whatever site dir provides them here.
-        try:
-            import ruamel.yaml  # noqa: F401
-
-            # .../site-packages/ruamel/yaml/__init__.py -> .../site-packages
-            dep_site = str(Path(ruamel.yaml.__file__).resolve().parents[2])
-            existing = env.get("PYTHONPATH", "")
-            if dep_site not in existing.split(os.pathsep):
-                env["PYTHONPATH"] = dep_site + (os.pathsep + existing if existing else "")
-        except ImportError:
-            pass
+        env = _voice_child_process_env()
         # Child scripts create their own FluxerAdapter instances to listen for
         # voice gateway events / perform the LiveKit handshake. Those internal
         # adapters must not start another plugin-managed supervisor from their
@@ -842,8 +978,11 @@ class FluxerVoiceSupervisorProcess:
             "stt_provider": "FLUXER_VOICE_STT_PROVIDER",
             "stt_model": "FLUXER_VOICE_STT_MODEL",
             "elevenlabs_language_code": "FLUXER_VOICE_ELEVENLABS_LANGUAGE_CODE",
-            "tts_provider": "FLUXER_VOICE_TTS_PROVIDER",
             "tts_voice": "FLUXER_VOICE_TTS_VOICE",
+            "kokoro_url": "FLUXER_VOICE_KOKORO_URL",
+            "kokoro_voice": "FLUXER_VOICE_KOKORO_VOICE",
+            "kokoro_model": "FLUXER_VOICE_KOKORO_MODEL",
+            "kokoro_api_key": "FLUXER_VOICE_KOKORO_API_KEY",
             "context_file": "FLUXER_VOICE_CONTEXT_FILE",
             "session_db": "FLUXER_VOICE_SESSION_DB",
             "turn_log_jsonl": "FLUXER_VOICE_TURN_LOG_JSONL",
@@ -1179,6 +1318,17 @@ def _normalize_reaction_emoji(value: Any) -> str:
     return text.replace(_VARIATION_SELECTOR_16, "")
 
 
+def _keycap_emojis_in_text(content: Any) -> List[str]:
+    """Option keycap emojis (1-4) that a message already spells out in text.
+
+    Matches both the full emoji-presentation form (digit + VS16 + keycap) and
+    the bare keycap form (digit + keycap) so a sender's exact encoding never
+    hides an option. Returns the send form, ordered 1-4 and deduped.
+    """
+    probe = str(content or "").replace(_VARIATION_SELECTOR_16, "")
+    return [emoji for emoji in _CLARIFY_REACTION_EMOJIS if f"{emoji[0]}\u20e3" in probe]
+
+
 def _reaction_choice_map(specs: Any) -> Dict[str, str]:
     return {_normalize_reaction_emoji(emoji): choice for emoji, choice, _label in specs}
 
@@ -1306,16 +1456,6 @@ class FluxerAdapter(BasePlatformAdapter):
             or extra.get("reply_to_mode")
             or getattr(config, "reply_to_mode", None)
         )
-        # One session per mention: create the turn's thread at ingest and
-        # dispatch the turn on the thread's own id, so core's thread-scoped
-        # session key gives every @mention in a channel a fresh session whose
-        # follow-ups continue in that thread. Disable with
-        # FLUXER_THREAD_SESSIONS=0 / extra.thread_sessions: false to restore
-        # one shared long-lived channel session.
-        self._thread_sessions = _coerce_bool(
-            _fluxer_env("FLUXER_THREAD_SESSIONS", extra.get("thread_sessions")),
-            True,
-        )
         self._thread_replies_enabled = _coerce_bool(
             _fluxer_env("FLUXER_THREAD_REPLIES", extra.get("thread_replies")),
             False,
@@ -1333,9 +1473,69 @@ class FluxerAdapter(BasePlatformAdapter):
         # each creating its own.
         self._threads_by_anchor: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._threads_by_anchor_max = 1000
+        # One creator per anchor. Sends for a turn interleave, so without this two
+        # of them both miss the map above, both POST the same thread, and the
+        # loser's turn is demoted to the parent channel by the failure path.
+        self._thread_create_locks: Dict[tuple[str, str], asyncio.Lock] = {}
+        # Anchors with a send inside, or queued on, their creation lock. The lock
+        # map is bounded, and a bound that evicted a lock still in use would hand
+        # the next send a second lock for the same anchor -- two creators again,
+        # which is the duplicate this lock exists to prevent -- so eviction skips
+        # the anchors listed here.
+        self._thread_create_lock_users: Dict[tuple[str, str], int] = {}
         # Parent channel of every thread this adapter created, so a thread
         # inherits its parent's allowlist status and can seed mention memory.
+        # Only a thread the adapter owns lands here: a thread a human created
+        # must stay independent of the parent channel's session and access rules.
         self._thread_parents: Dict[str, str] = {}
+        # Whether each known thread is one THIS adapter opened. A bot-owned thread
+        # inherits its parent channel's free-response status (it is where the bot
+        # was addressed); a thread a human created must not, or the whole channel
+        # becomes reachable through a thread the operator never allowlisted.
+        self._thread_owners: Dict[str, bool] = {}
+        # Thread metadata read back from the API, so the parent/owner of a thread
+        # is resolved once per process rather than once per follow-up message.
+        # Cleared per thread when the thread is forgotten.
+        self._thread_info_cache: Dict[str, Dict[str, Any]] = {}
+        # Auto-thread anchors whose thread this adapter has not created yet:
+        # ``anchor message id`` -> ``parent channel id``. Fluxer gives a thread the
+        # id of the message it was started from, so the session container of the
+        # message that opens a thread IS that thread, and the reply, the typing
+        # indicator and the approval prompt all have to be routed to it --
+        # creating it on first use.
+        self._threads_pending: Dict[str, str] = {}
+        # Auto-threads with a turn executing right now, keyed
+        # ``(parent_chat_id, user_id)`` -> ``{thread_id: live turn count}``. This is
+        # a narrow adapter-local index for one case: a command typed in the PARENT
+        # channel that has to address the turn running in this user's thread. It
+        # never changes the persisted session key, and the count keeps one ending
+        # turn from erasing another's entry.
+        self._active_auto_threads: Dict[tuple[str, str], Dict[str, int]] = {}
+        # The container a GOAL lives in, keyed ``(parent_chat_id, user_id)``. A goal
+        # outlives any single turn -- it is paused between turns and resumed later --
+        # so ``_active_auto_threads`` cannot carry this link: that entry is released
+        # the moment its turn ends, and a paused goal's ``/goal resume`` typed in the
+        # parent channel would then address the empty channel session instead of the
+        # goal's thread. Written when a kickoff command claims its anchor, read by the
+        # goal-control commands, dropped when the goal ends or its thread dies.
+        self._goal_threads: OrderedDict[tuple[str, str], str] = OrderedDict()
+        # The kind of a channel id learned from the API (``thread`` / ``channel``).
+        # Fluxer's own MESSAGE_CREATE payload carries no ``channel_type`` and no
+        # nested channel object, so the raw event cannot classify itself; without
+        # this a follow-up typed inside a thread was read as a channel message and
+        # keyed to a different session than the turn that opened the thread.
+        self._channel_kinds: OrderedDict[str, str] = OrderedDict()
+        # Anchor message ids that must NOT open a thread of their own: a text
+        # command typed in a thread-enabled channel. The command addresses the turn
+        # already running in that chat, so threading its own message creates a
+        # container with no session behind it (live artefact: an active thread
+        # named ``/stop``).
+        self._no_thread_anchors: set = set()
+        # Containers delivery found deleted: the container to use instead. A
+        # deleted thread's id never comes back, so the redirect holds for the rest
+        # of the process and every later send for that turn lands in the parent
+        # instead of failing against the same missing thread.
+        self._dead_containers: Dict[str, str] = {}
         # Routing belongs to the executing event, not the channel's newest
         # message or the typing lifetime. Child tasks inherit the context;
         # queued turns rebind it when their processing actually begins.
@@ -1372,6 +1572,14 @@ class FluxerAdapter(BasePlatformAdapter):
         self._native_command_guild_ids = _split_ids(
             _fluxer_env("FLUXER_NATIVE_COMMAND_GUILDS") or extra.get("native_command_guilds")
         )
+        # Outbound rich embeds via metadata["embeds"]. On by default; a build
+        # that rejects the embeds field disables them for the session instead
+        # of losing messages (mirrors the components compatibility gate).
+        self._outbound_embeds_enabled = _coerce_bool(
+            _fluxer_env("FLUXER_OUTBOUND_EMBEDS", extra.get("outbound_embeds")),
+            True,
+        )
+        self._outbound_embeds_supported = True
         self._mentioned_threads: OrderedDict[str, None] = OrderedDict()
         self._mentioned_threads_max = 5000
         self._home_channel_ids: set[str] = set()
@@ -1393,6 +1601,10 @@ class FluxerAdapter(BasePlatformAdapter):
         self._listener_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
+        self._watchdog_task: Optional[asyncio.Task] = None
+        # Set when a disconnect asks for a reconnect while one is already running,
+        # so the running loop cannot report success over a listener that just died.
+        self._reconnect_requested = False
         self._last_seq: Optional[int] = None
         self._last_heartbeat_sent_at: Optional[float] = None
         self._last_heartbeat_ack_at: Optional[float] = None
@@ -1418,6 +1630,12 @@ class FluxerAdapter(BasePlatformAdapter):
         # opened last, so /title needs this to rename the session's own thread
         # rather than whoever happened to post most recently.
         self._auto_thread_by_session: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        # ``thread_id`` -> the name THIS adapter last wrote to that thread. A rename
+        # guard is an authorisation, not a label: it says "the current name is still
+        # one I chose, so I may replace it". An adopted thread's server name may be a
+        # human's, so it must never be stored here -- it lives in the label maps
+        # above for display only.
+        self._auto_thread_guards: OrderedDict[str, str] = OrderedDict()
         # Live lookups for a thread that is still waiting for its session title.
         self._title_tasks: Dict[str, asyncio.Task] = {}
         # Hermes' session store, opened lazily and read-only (see
@@ -1434,6 +1652,12 @@ class FluxerAdapter(BasePlatformAdapter):
         self._pending_exec_approvals: Dict[str, Dict[str, Any]] = {}
         self._pending_component_actions: Dict[str, Dict[str, Any]] = {}
         self._pending_reaction_actions: Dict[str, Dict[str, Any]] = {}
+        self._pending_clarify_cards: Dict[str, Dict[str, Any]] = {}
+        self._reaction_forwards: OrderedDict[str, float] = OrderedDict()
+        self._reaction_forwards_inflight: set[str] = set()
+        # Tombstones keep retired clarification clicks out of the generic DM
+        # fallback. Bounded independently from the active cards/actions.
+        self._clarify_message_ids: OrderedDict[str, None] = OrderedDict()
         self._pending_voice_joins: Dict[str, Dict[str, Any]] = {}
         self._last_voice_server_update: Optional[Dict[str, Any]] = None
         self._voice_server_update_handler: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]] = None
@@ -1468,45 +1692,76 @@ class FluxerAdapter(BasePlatformAdapter):
             _LIVE_ADAPTERS.add(self)
             self._mark_connected()
             await self._connect_gateway_once()
+            # Start (or restart) the liveness watch: from here on, an absent
+            # listener must reconnect instead of leaving the platform silently deaf.
+            self._start_watchdog()
             if not is_reconnect:
                 await self._maybe_register_native_commands()
             self._voice_supervisor.start()
             return True
+        except asyncio.CancelledError:
+            # Host connect timeouts cancel this coroutine after the socket and
+            # watchdog may already exist. Cancellation must not orphan them.
+            await self.disconnect()
+            raise
         except Exception as exc:
-            await self._voice_supervisor.stop()
-            self._mark_disconnected()
+            await self.disconnect()
             logger.warning("Fluxer connect failed: %s", exc)
             self._set_fatal_error("connect_failed", f"Fluxer connect failed: {exc}", retryable=True)
             return False
 
     async def disconnect(self) -> None:
-        await self._voice_supervisor.stop()
+        # Close recovery admission before the first await: voice shutdown can
+        # take seconds, during which neither listener nor watchdog may reconnect.
         self._closing = True
         self._running = False
         _LIVE_ADAPTERS.discard(self)
         self._close_session_store()
-        for task in list(self._title_tasks.values()):
-            if task and not task.done():
-                task.cancel()
+        tasks = [*self._title_tasks.values(), *self._typing_tasks.values()]
         self._title_tasks.clear()
-        for task in (self._heartbeat_task, self._listener_task, self._reconnect_task):
-            if task and not task.done():
-                task.cancel()
-        for task in list(self._typing_tasks.values()):
-            if task and not task.done():
-                task.cancel()
         self._typing_tasks.clear()
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
+        tasks.extend(task for task in (self._reconnect_task, self._watchdog_task) if task is not None)
+        self._reconnect_task = None
+        self._watchdog_task = None
+        self._reconnect_requested = False
+        self._gateway_ready_event.clear()
+        try:
+            await self._retire_gateway_connection(*tasks)
+        finally:
+            await self._voice_supervisor.stop()
+            self._mark_disconnected()
+
+    async def _retire_gateway_connection(self, *additional_tasks: asyncio.Task) -> None:
+        """Detach, close and join a connection even if its owner is canceled."""
+        old_ws = self._ws
+        old_tasks = (self._heartbeat_task, self._listener_task, *additional_tasks)
         self._ws = None
         self._heartbeat_task = None
         self._listener_task = None
-        self._reconnect_task = None
-        self._gateway_ready_event.clear()
-        self._mark_disconnected()
+        current = asyncio.current_task()
+        retired_tasks = {task for task in old_tasks if task is not None and task is not current}
+        for task in retired_tasks:
+            if not task.done():
+                task.cancel()
+
+        async def close_and_join() -> None:
+            try:
+                if old_ws is not None:
+                    await old_ws.close()
+            except Exception:
+                pass
+            finally:
+                if retired_tasks:
+                    await asyncio.gather(*retired_tasks, return_exceptions=True)
+
+        # Once detached, disconnect() cannot find these resources again. Keep
+        # their cleanup owned and joined across a host timeout or shutdown cancel.
+        cleanup = asyncio.create_task(close_and_join(), name="fluxer-gateway-retire")
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
 
     async def _connect_gateway_once(self) -> None:
         if not self.gateway_url:
@@ -1517,19 +1772,8 @@ class FluxerAdapter(BasePlatformAdapter):
 
         import websockets
 
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-        if self._heartbeat_task and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-        current = asyncio.current_task()
-        if self._listener_task and self._listener_task is not current and not self._listener_task.done():
-            self._listener_task.cancel()
-        self._ws = None
-        self._heartbeat_task = None
-        self._listener_task = None
+        # Retired listeners cannot invalidate a replacement from their finally.
+        await self._retire_gateway_connection()
         self._awaiting_heartbeat_ack = False
         self._last_heartbeat_sent_at = None
         self._last_heartbeat_ack_at = None
@@ -1545,20 +1789,60 @@ class FluxerAdapter(BasePlatformAdapter):
         logger.info("Fluxer gateway websocket connected")
         await self._recover_backlog(cutoff=reconnect_cutoff)
 
+    def _start_watchdog(self) -> None:
+        """Ensure exactly one liveness watchdog task is running."""
+        task = self._watchdog_task
+        if task is not None and not task.done():
+            return
+        self._watchdog_task = asyncio.create_task(
+            self._gateway_watchdog_loop(), name="fluxer-gateway-watchdog"
+        )
+
     def _schedule_reconnect(self, reason: str) -> None:
         if self._closing:
             return
         if self._reconnect_task and not self._reconnect_task.done():
+            # A reconnect loop is already running, but it may have created the
+            # very listener that just died (a gateway that closes the socket
+            # straight after READY, or a backlog recovery that outlives the
+            # connection). Dropping the request here is how the platform went
+            # silent for hours: the loop then reported success and nothing was
+            # left to reconnect. Record the request instead and let the loop
+            # re-check liveness before it claims success.
+            self._reconnect_requested = True
             return
+        self._reconnect_requested = False
         logger.warning("Fluxer gateway disconnected (%s); scheduling reconnect", reason)
         self._reconnect_task = asyncio.create_task(self._reconnect_loop(reason), name="fluxer-reconnect")
 
+    def _listener_is_alive(self) -> bool:
+        """True while the current websocket listener task can still receive."""
+        task = self._listener_task
+        return bool(task is not None and not task.done())
+
     async def _reconnect_loop(self, reason: str) -> None:
         delay = _RECONNECT_BASE_DELAY
+        # Publish this loop as the in-flight reconnect for its whole lifetime. A
+        # nested ``_connect_gateway_once`` must never see the slot empty and start a
+        # second loop; the retry stays inside this task.
+        self._reconnect_task = asyncio.current_task()
         while not self._closing:
             try:
                 await asyncio.sleep(delay)
+                self._reconnect_requested = False
                 await self._connect_gateway_once()
+                # The socket connecting is not the same as the listener surviving.
+                # A gateway that drops the session immediately after READY leaves a
+                # closed websocket and a finished listener task, so verify the
+                # receive path before declaring this attempt a success -- otherwise
+                # the adapter publishes "connected" with nothing reading the socket.
+                if not self._listener_is_alive():
+                    raise RuntimeError("listener exited during reconnect")
+                if self._reconnect_requested:
+                    # A disconnect arrived while this attempt was connecting: the
+                    # listener that request referred to may already be gone, so
+                    # keep looping instead of publishing a success over it.
+                    raise RuntimeError("connection dropped while reconnecting")
                 self._mark_connected()
                 self._voice_supervisor.start()
                 logger.info("Fluxer gateway reconnected after %s", reason)
@@ -1568,6 +1852,45 @@ class FluxerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.warning("Fluxer reconnect failed: %s; retrying in %.1fs", exc, delay)
                 delay = min(delay * 2, _RECONNECT_MAX_DELAY)
+        # Leaving the loop: release the slot only if it is still ours, so a newer
+        # scheduled reconnect is not clobbered by this one exiting.
+        if self._reconnect_task is asyncio.current_task():
+            self._reconnect_task = None
+
+    async def _gateway_watchdog_loop(self) -> None:
+        """Reconnect when the websocket listener disappears without a trace.
+
+        ``_listen_loop`` reports its own death, but a task can also end while no
+        reconnect was armed (see ``_schedule_reconnect``) or be cancelled by a
+        path that never re-schedules. Nothing else in the adapter notices, so a
+        silent death left Fluxer unreachable for 20 hours with no log line after
+        the reconnect. This loop is the backstop: while the adapter believes it
+        is connected, an absent listener or websocket means reconnect now.
+        """
+        try:
+            while not self._closing:
+                await asyncio.sleep(_GATEWAY_WATCHDOG_INTERVAL_SECONDS)
+                if self._closing:
+                    continue
+                # A reconnect already in flight owns recovery; do not race it.
+                if self._reconnect_task is not None and not self._reconnect_task.done():
+                    continue
+                # Deliberately not gated on ``_running``: a teardown path that
+                # cleared it without re-arming anything is exactly the state that
+                # left Fluxer deaf for 20 hours. An absent socket or listener is
+                # the fact that matters, whatever the flag says.
+                if self._ws is None or not self._listener_is_alive():
+                    logger.warning(
+                        "Fluxer gateway watchdog: receive path is gone (%s); reconnecting",
+                        "no websocket" if self._ws is None else "listener task ended",
+                    )
+                    self._mark_disconnected()
+                    self._schedule_reconnect("watchdog found no live listener")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Fluxer gateway watchdog stopped: %s", type(exc).__name__)
+
 
     def _sanitize_outbound_mentions(self, content: str) -> str:
         """Fail closed for global/role pings in model-generated Fluxer output.
@@ -1605,11 +1928,128 @@ class FluxerAdapter(BasePlatformAdapter):
         payload.update(extra)
         return payload
 
+    def _edit_payload_for(self, content: str, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """PATCH payload for ``edit_message``: content always; embeds only when
+        the caller supplied them (PATCH replaces the whole list, so an edit
+        without embeds must leave the message's embeds untouched)."""
+        meta = metadata or {}
+        if isinstance(meta.get("embeds"), list) and not meta["embeds"]:
+            # An explicit clear is not creation of a new card: honor it even
+            # when new outbound embeds are disabled for this adapter.
+            return self._outbound_message_payload(content, embeds=[])
+        if "embeds" not in meta or not (self._outbound_embeds_enabled and self._outbound_embeds_supported):
+            return self._outbound_message_payload(content)
+        embeds = self._normalize_outbound_embeds(meta["embeds"])
+        if not embeds:
+            # Junk embeds (non-dict entries) are treated as "not supplied":
+            # PATCH replaces the whole list, so an empty list would wipe the
+            # message's existing embeds.
+            return self._outbound_message_payload(content)
+        return self._outbound_message_payload(content, embeds=embeds)
+
+    def _record_outbound_embed_rejection(self, exc: BaseException) -> None:
+        # A late unrelated rejection must not undo a sibling's session disable.
+        if _body_mentions(exc, "embed") is not False:
+            self._outbound_embeds_supported = False
+        # HTTP exception strings include request URLs; keep deployment IDs,
+        # credentials and response text out of compatibility diagnostics.
+        logger.warning(
+            "Fluxer embed request rejected (status=%s, %s); retrying content-only; session embeds %s",
+            getattr(getattr(exc, "response", None), "status_code", None),
+            type(exc).__name__,
+            "enabled" if self._outbound_embeds_supported else "disabled",
+        )
+
+    @staticmethod
+    def _normalize_outbound_embeds(value: Any) -> List[Dict[str, Any]]:
+        """Coerce ``metadata["embeds"]`` into safe rich-embed dicts (≤10).
+        Only shape work lives here: non-dicts are dropped, a lone dict becomes a
+        one-element list, ``type`` is forced to ``rich`` (the only sendable kind),
+        and per-field caps use Fluxer's UTF-16 units, including media alt text.
+        Deeper validation stays with the server.
+        """
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+
+        def clip(text: str, limit: int) -> str:
+            # Bound the work before encoding and never emit half an emoji.
+            return text[:limit].encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore")
+
+        embeds: List[Dict[str, Any]] = []
+        for entry in value[:10]:
+            if not isinstance(entry, dict):
+                continue
+            embed = {k: v for k, v in entry.items() if k != "type"}
+            embed["type"] = "rich"
+            embed = dict(embed)  # never mutate the caller's dicts
+            if isinstance(embed.get("title"), str):
+                embed["title"] = clip(embed["title"], 256)
+            if isinstance(embed.get("description"), str):
+                embed["description"] = clip(embed["description"], 4096)
+            if isinstance(embed.get("footer"), dict):
+                embed["footer"] = dict(embed["footer"])
+                if isinstance(embed["footer"].get("text"), str):
+                    embed["footer"]["text"] = clip(embed["footer"]["text"], 2048)
+            if isinstance(embed.get("author"), dict):
+                embed["author"] = dict(embed["author"])
+                if isinstance(embed["author"].get("name"), str):
+                    embed["author"]["name"] = clip(embed["author"]["name"], 256)
+            for key in ("image", "thumbnail"):
+                if isinstance(embed.get(key), dict):
+                    embed[key] = dict(embed[key])
+                    if isinstance(embed[key].get("description"), str):
+                        embed[key]["description"] = clip(embed[key]["description"], 4096)
+            fields = embed.get("fields")
+            if isinstance(fields, list):
+                embed["fields"] = [
+                    {k: (clip(v, 256 if k == "name" else 1024) if k in ("name", "value") and isinstance(v, str) else v)
+                     for k, v in f.items() if k in ("name", "value", "inline")}
+                    for f in fields[:25] if isinstance(f, dict)
+                ]
+            embeds.append(embed)
+        return embeds
+
     async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> None:
         await self._request(
             "PUT",
             f"/channels/{_quote_id(chat_id)}/messages/{_quote_id(message_id)}/reactions/{_quote_id(emoji)}/@me",
         )
+
+    async def _run_optional_ui(self, operation: Awaitable[Any]) -> None:
+        """Await best-effort UI within one deadline; cancel and drain on expiry.
+
+        Do not shield or detach the operation: wait_for lets the HTTP client's
+        context manager close before returning and propagates caller cancellation.
+        """
+        try:
+            await asyncio.wait_for(operation, timeout=_OPTIONAL_UI_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.debug("Fluxer optional prompt UI failed (%s)", type(exc).__name__)
+
+    async def _add_optional_reactions(self, chat_id: str, message_id: str, emojis: List[str]) -> None:
+        if not emojis:
+            return
+
+        async def attach() -> None:
+            for emoji in emojis:
+                try:
+                    await self._add_reaction(chat_id, message_id, emoji)
+                except Exception as exc:
+                    logger.debug("Fluxer optional reaction failed (%s)", type(exc).__name__)
+
+        await self._run_optional_ui(attach())
+
+    async def _attach_keycap_reactions(self, chat_id: str, message_id: str, content: str) -> None:
+        """Make a plain-message decision ask tappable.
+
+        A message that spells its options out as 1-4 keycap emojis gets the
+        same keycaps attached as reactions, so an allowed user can answer with
+        one tap (forwarded via ``_maybe_forward_reaction_answer``). Best effort
+        only: failures are logged and never affect the send.
+        """
+        await self._add_optional_reactions(chat_id, message_id, _keycap_emojis_in_text(content))
 
     async def add_reaction(
         self,
@@ -1694,6 +2134,11 @@ class FluxerAdapter(BasePlatformAdapter):
             # the triggering message, then the channel itself.
             target_chat_id, payload, auto_thread_id = await self._resolve_outbound_target(chat_id, reply_to, metadata)
             self._known_channel_ids.add(str(target_chat_id))
+            embeds = (
+                self._normalize_outbound_embeds((metadata or {}).get("embeds"))
+                if self._outbound_embeds_enabled
+                else []
+            )
 
             # Mention neutralization inserts zero-width characters. Apply it
             # before measuring so the final wire payload cannot cross Fluxer's
@@ -1703,8 +2148,45 @@ class FluxerAdapter(BasePlatformAdapter):
             message_ids: List[str] = []
             responses: List[Dict[str, Any]] = []
 
+            # A stale or cross-container ``message_reference`` answers 404
+            # UNKNOWN_MESSAGE. That names the reference, not the delivery
+            # container, so retry ONCE in the same container without it instead
+            # of reading the 404 as a deleted thread (which used to escape to the
+            # parent with the invalid reference still attached) or dropping the
+            # message outright.
+            reference_ok = True
+
+            async def _post_chunk(target: str, body: Dict[str, Any]) -> Dict[str, Any]:
+                nonlocal reference_ok
+                # Another reduction (embeds or container) can re-enter this
+                # helper with the original chunk dict. Never resurrect a reference
+                # already rejected by the server earlier in this send.
+                if not reference_ok:
+                    body = {key: value for key, value in body.items() if key != "message_reference"}
+                url = f"/channels/{_quote_id(target)}/messages"
+                try:
+                    return await self._request("POST", url, json=body)
+                except Exception as exc:
+                    if not (
+                        reference_ok
+                        and _is_unknown_message_error(exc)
+                        and "message_reference" in body
+                    ):
+                        raise
+                    reference_ok = False
+                    logger.info('Fluxer message reference is unknown; retrying in the same container without it')
+                    # Rebuild rather than mutate in place: the dict was already
+                    # handed to a request. Later split chunks are built from the
+                    # shared payload, so the reference is dropped there too.
+                    body = {k: v for k, v in body.items() if k != "message_reference"}
+                    payload.pop("message_reference", None)
+                    return await self._request("POST", url, json=body)
+
             for index, chunk in enumerate(chunks):
                 chunk_payload = self._outbound_message_payload(chunk, **payload)
+                if index == 0 and embeds and self._outbound_embeds_supported:
+                    # Embeds ride the first chunk only; continuations are text.
+                    chunk_payload["embeds"] = embeds
                 if index > 0 and self._reply_to_mode != "all":
                     # "first" (default) and "off" keep the reference on the first
                     # split chunk only; repeating it on every continuation
@@ -1712,43 +2194,46 @@ class FluxerAdapter(BasePlatformAdapter):
                     # "all" mirrors the Discord adapter's every-chunk reference.
                     chunk_payload.pop("message_reference", None)
 
-                try:
-                    data = await self._request(
-                        "POST",
-                        f"/channels/{_quote_id(target_chat_id)}/messages",
-                        json=chunk_payload,
-                    )
-                except Exception as exc:
-                    # A thread this adapter chose can be deleted between the
-                    # progress bubble and the reply. Abandon it and post to the
-                    # parent channel rather than losing the message.
-                    if not (auto_thread_id and _is_missing_channel_error(exc)):
-                        raise
-                    logger.info(
-                        "Fluxer thread %s is gone; falling back to channel %s",
-                        auto_thread_id,
-                        chat_id,
-                    )
-                    self._forget_thread(auto_thread_id)
-                    self._disable_turn_thread(chat_id, reply_to, metadata)
-                    auto_thread_id = None
-                    target_chat_id = str(chat_id)
-                    self._known_channel_ids.add(target_chat_id)
-                    if reply_to and self._reply_to_mode != "off":
-                        # Restore the reference in the shared payload as well: the
-                        # remaining chunks of a split reply are rebuilt from it, so
-                        # patching only this chunk would leave every later one
-                        # unlinked after a fallback. The mode still decides where
-                        # the reference lands.
-                        payload["message_reference"] = {"message_id": str(reply_to)}
-                        chunk_payload["message_reference"] = {"message_id": str(reply_to)}
-                        if index > 0 and self._reply_to_mode != "all":
+                # Each explicit rejection consumes one fallback dimension:
+                # abandon the automatic thread or drop embeds, at most once each.
+                # Re-enter the same handler so either failure order composes.
+                while True:
+                    try:
+                        data = await _post_chunk(target_chat_id, chunk_payload)
+                        break
+                    except Exception as exc:
+                        if auto_thread_id and _is_missing_channel_error(exc):
+                            logger.info("Fluxer automatic thread is gone; falling back to parent channel")
+                            fallback_chat = (
+                                self._thread_parents.get(str(chat_id))
+                                or self._threads_pending.get(str(chat_id))
+                                or str(chat_id)
+                            )
+                            self._forget_thread(auto_thread_id)
+                            self._disable_turn_thread(chat_id, reply_to, metadata)
+                            self._remember_dead_container(auto_thread_id, fallback_chat)
+                            self._remember_dead_container(chat_id, fallback_chat)
+                            auto_thread_id = None
+                            target_chat_id = str(fallback_chat)
+                            self._known_channel_ids.add(target_chat_id)
+                            payload.pop("message_reference", None)
                             chunk_payload.pop("message_reference", None)
-                    data = await self._request(
-                        "POST",
-                        f"/channels/{_quote_id(target_chat_id)}/messages",
-                        json=chunk_payload,
-                    )
+                            if reply_to and self._reply_to_mode != "off" and reference_ok:
+                                # Restore the shared reference for later chunks too;
+                                # the configured mode still decides its placement.
+                                payload["message_reference"] = {"message_id": str(reply_to)}
+                                chunk_payload["message_reference"] = {"message_id": str(reply_to)}
+                                if index > 0 and self._reply_to_mode != "all":
+                                    chunk_payload.pop("message_reference", None)
+                            continue
+                        if "embeds" in chunk_payload and _is_body_rejection(exc):
+                            # Use this payload, not the shared session flag: another
+                            # send may have disabled embeds while this one was in flight.
+                            # Never retry an ambiguous timeout, 429 or 5xx here.
+                            self._record_outbound_embed_rejection(exc)
+                            chunk_payload = {key: value for key, value in chunk_payload.items() if key != "embeds"}
+                            continue
+                        raise
                 responses.append(data)
                 if data.get("id"):
                     message_id = str(data["id"])
@@ -1764,6 +2249,10 @@ class FluxerAdapter(BasePlatformAdapter):
                         responses[-1] = {**data, "delivery_verified": True, "delivery_readback": verified}
                     else:
                         responses[-1] = {**data, "delivery_verified": False}
+                    if not (metadata or {}).get("_fluxer_clarify"):
+                        await self._attach_keycap_reactions(
+                            target_chat_id, message_id, chunk_payload["content"]
+                        )
 
             return SendResult(
                 success=True,
@@ -1783,7 +2272,7 @@ class FluxerAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Send a dangerous-command approval prompt with clickable reactions."""
-        target_id = str((metadata or {}).get("thread_id") or chat_id)
+        target_id = await self._resolve_thread_container(chat_id, metadata, session_key)
         cmd_display = command if len(command) <= 3200 else command[:3197] + "..."
         reaction_hint = " • ".join(f"{emoji} {label}" for emoji, _choice, label in _EXEC_APPROVAL_REACTIONS)
         content = (
@@ -1833,7 +2322,9 @@ class FluxerAdapter(BasePlatformAdapter):
                     "channel_id": target_id,
                     "choice": choice,
                 }
-                await self._add_reaction(target_id, message_id, emoji)
+            await self._add_optional_reactions(
+                target_id, message_id, [emoji for emoji, _choice, _label in _EXEC_APPROVAL_REACTIONS]
+            )
             return SendResult(success=True, message_id=message_id, raw_response=data)
         except Exception as exc:
             logger.warning("Fluxer exec approval prompt failed: %s", exc)
@@ -1849,7 +2340,7 @@ class FluxerAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Send a slash-command confirmation prompt with clickable reactions."""
-        target_id = str((metadata or {}).get("thread_id") or chat_id)
+        target_id = await self._resolve_thread_container(chat_id, metadata, session_key)
         content_message = (message or "").rstrip()
         if not re.search(r"/(?:approve|always|cancel)", content_message, flags=re.IGNORECASE):
             content_message = f"{content_message}\n\n_Text fallback: reply `/approve`, `/always`, or `/cancel`._"
@@ -1888,7 +2379,9 @@ class FluxerAdapter(BasePlatformAdapter):
                     "channel_id": target_id,
                     "choice": choice,
                 }
-                await self._add_reaction(target_id, message_id, emoji)
+            await self._add_optional_reactions(
+                target_id, message_id, [emoji for emoji, _choice, _label in _SLASH_CONFIRM_REACTIONS]
+            )
             return SendResult(success=True, message_id=message_id, raw_response=data)
         except Exception as exc:
             logger.warning("Fluxer slash confirm prompt failed: %s", exc)
@@ -1936,11 +2429,32 @@ class FluxerAdapter(BasePlatformAdapter):
                     MAX_MESSAGE_LENGTH,
                     len_fn=utf16_len,
                 )[0]
-            data = await self._request(
-                "PATCH",
-                f"/channels/{_quote_id(target_chat_id)}/messages/{_quote_id(message_id)}",
-                json=self._outbound_message_payload(formatted),
-            )
+            edit_payload = self._edit_payload_for(formatted, metadata)
+            try:
+                data = await self._request(
+                    "PATCH",
+                    f"/channels/{_quote_id(target_chat_id)}/messages/{_quote_id(message_id)}",
+                    json=edit_payload,
+                )
+            except Exception as exc:
+                if (
+                    "embeds" not in edit_payload
+                    or edit_payload["embeds"] == []
+                    or not _is_body_rejection(exc)
+                ):
+                    # A refused explicit clear must not become a successful
+                    # content-only edit that silently leaves the old card.
+                    raise
+                # Same compatibility gate as send(): deliver the edit without
+                # embeds rather than losing it; session-disable only when the
+                # body blames embeds (or is unreadable).
+                self._record_outbound_embed_rejection(exc)
+                edit_payload.pop("embeds", None)
+                data = await self._request(
+                    "PATCH",
+                    f"/channels/{_quote_id(target_chat_id)}/messages/{_quote_id(message_id)}",
+                    json=edit_payload,
+                )
             # Intermediate streaming edits are intentionally not content-checked:
             # a later PATCH can land before this edit's GET read-back, making the
             # read-back newer than ``formatted`` and producing a false mismatch.
@@ -1961,8 +2475,10 @@ class FluxerAdapter(BasePlatformAdapter):
                 raw_response=raw_response,
             )
         except Exception as exc:
-            logger.warning("Fluxer edit failed for message %s: %s", message_id, exc)
-            return SendResult(success=False, error=str(exc), retryable=True)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+            logger.warning("Fluxer edit failed (%s)", reason)
+            return SendResult(success=False, error=f"Fluxer edit failed ({reason})", retryable=True)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a Fluxer message when gateway cleanup/ephemeral flows ask."""
@@ -2166,6 +2682,10 @@ class FluxerAdapter(BasePlatformAdapter):
                 self._turn_anchor.pop(turn_key, None)
         self._known_channel_ids.discard(tid)
         self._thread_parents.pop(tid, None)
+        self._thread_owners.pop(tid, None)
+        self._thread_info_cache.pop(tid, None)
+        self._threads_pending.pop(tid, None)
+        self._channel_kinds.pop(tid, None)
         self._mentioned_threads.pop(tid, None)
         for key in [k for k, v in self._threads_by_anchor.items() if v == tid]:
             self._threads_by_anchor.pop(key, None)
@@ -2173,6 +2693,9 @@ class FluxerAdapter(BasePlatformAdapter):
             self._auto_thread_by_chat.pop(chat_key, None)
         for session_key in [k for k, v in self._auto_thread_by_session.items() if v[0] == tid]:
             self._auto_thread_by_session.pop(session_key, None)
+        for goal_key in [k for k, v in self._goal_threads.items() if v == tid]:
+            self._goal_threads.pop(goal_key, None)
+        self._auto_thread_guards.pop(tid, None)
 
     def _pinned_turn_anchor(self, chat_id: str) -> str:
         """Anchor message pinned when the current turn started, else ``""``."""
@@ -2202,25 +2725,6 @@ class FluxerAdapter(BasePlatformAdapter):
             self._turn_thread_disabled.pop()
         self._turn_thread_disabled.add(key)
 
-    def _turn_target_is_thread(self, chat_id: str) -> bool:
-        """True when ``chat_id`` already IS a thread this turn must not re-thread.
-
-        Covers threads this adapter created at ingest (keyed in
-        ``_thread_parents``) and any other thread the live turn is addressed to
-        (its source carries ``chat_type == "thread"``). Sending there is the
-        reply; opening another thread underneath it is not.
-        """
-        if str(chat_id) in self._thread_parents:
-            return True
-        context = self._turn_context.get()
-        event = context[0] if context else None
-        source = getattr(event, "source", None)
-        return bool(
-            source is not None
-            and str(getattr(source, "chat_id", "")) == str(chat_id)
-            and getattr(source, "chat_type", "") == "thread"
-        )
-
     async def handle_message(self, event: MessageEvent) -> None:
         # Inline commands execute here; spawned work inherits the context.
         marker = self._turn_context.set((event, ""))
@@ -2234,15 +2738,150 @@ class FluxerAdapter(BasePlatformAdapter):
         # actual event, keeping ownership until final/footer/media delivery ends.
         marker = self._turn_context.set((event, session_key))
         key = self._turn_key(event.source.chat_id)
+        active_thread = self._register_active_auto_thread(event.source)
         try:
             await super()._process_message_background(event, session_key)
         finally:
             try:
                 await self.stop_typing(event.source.chat_id)
             finally:
+                if active_thread:
+                    self._unregister_active_auto_thread(*active_thread)
                 self._turn_anchor.pop(key, None)
                 self._turn_thread_disabled.discard(key)
                 self._turn_context.reset(marker)
+
+    def _register_active_auto_thread(self, source: Any) -> Optional[tuple[str, str, str]]:
+        """Track a turn executing in this adapter's own thread, for parent commands.
+
+        Only a thread this adapter opened qualifies: a thread a human created has
+        no parent-channel session to be reached from, and retargeting a parent
+        command into it would cancel a turn the operator never started.
+        """
+        parent = str(getattr(source, "parent_chat_id", None) or "").strip()
+        user_id = str(getattr(source, "user_id", None) or "").strip()
+        thread_id = str(getattr(source, "chat_id", None) or "").strip()
+        if not (parent and user_id and thread_id):
+            return None
+        if str(getattr(source, "chat_type", None) or "") != "thread":
+            return None
+        # A first-turn source is admitted before its thread exists; the pending
+        # parent is the adapter's proof that it chose this prospective container.
+        if self._thread_is_bot_owned(thread_id) is not True and not self._threads_pending.get(thread_id):
+            return None
+        threads = self._active_auto_threads.setdefault((parent, user_id), {})
+        threads[thread_id] = threads.get(thread_id, 0) + 1
+        return parent, user_id, thread_id
+
+    def _unregister_active_auto_thread(self, parent: str, user_id: str, thread_id: str) -> None:
+        """Release one live turn on a thread; the entry goes when the last ends."""
+        key = (str(parent), str(user_id))
+        threads = self._active_auto_threads.get(key)
+        if not threads:
+            return
+        remaining = threads.get(str(thread_id), 0) - 1
+        if remaining > 0:
+            threads[str(thread_id)] = remaining
+        else:
+            threads.pop(str(thread_id), None)
+        if not threads:
+            self._active_auto_threads.pop(key, None)
+
+    def _active_auto_thread_for_user(self, parent: str, user_id: str) -> Optional[str]:
+        """That user's one live auto-thread under ``parent``, or ``None``.
+
+        ``None`` for zero threads AND for two: a command cannot be retargeted at an
+        arbitrary member of a set, and cancelling the wrong run is worse than
+        leaving the command on the parent channel.
+        """
+        threads = self._active_auto_threads.get((str(parent), str(user_id))) or {}
+        return next(iter(threads)) if len(threads) == 1 else None
+
+    def _remember_goal_thread(self, channel_id: str, user_id: str, thread_id: str) -> None:
+        """Link a goal to the container its kickoff claimed, for the goal's lifetime.
+
+        A goal spans turns: it is paused between them and resumed later, so the
+        live-turn index cannot carry this. That entry is released the moment its turn
+        ends, which would leave a paused goal's ``/goal resume`` typed in the parent
+        channel addressing the empty channel session.
+        """
+        key = (str(channel_id or ""), str(user_id or ""))
+        tid = str(thread_id or "").strip()
+        if not key[0] or not key[1] or not tid:
+            return
+        self._goal_threads[key] = tid
+        self._goal_threads.move_to_end(key)
+        while len(self._goal_threads) > self._threads_by_anchor_max:
+            self._goal_threads.popitem(last=False)
+
+    def _goal_thread_for(self, channel_id: str, user_id: str) -> Optional[str]:
+        """The container this user's goal lives in, unless it is known to be gone."""
+        key = (str(channel_id or ""), str(user_id or ""))
+        tid = self._goal_threads.get(key)
+        if not tid:
+            return None
+        if self._dead_containers.get(tid):
+            # A deleted thread's id never comes back: forget the link and let the
+            # command address the channel instead of a container that is not there.
+            self._goal_threads.pop(key, None)
+            return None
+        return tid
+
+    def _forget_goal_thread(self, channel_id: str, user_id: str) -> None:
+        self._goal_threads.pop((str(channel_id or ""), str(user_id or "")), None)
+
+    def _command_targets_active_thread(self, data: Dict[str, Any], channel_id: str) -> Optional[str]:
+        """The active auto-thread a parent-channel command should address, if any.
+
+        A turn this adapter moved into a thread is keyed on the THREAD, so a command
+        typed in the parent channel derives the channel's session key and addresses a
+        session with no run -- while the real turn keeps going. Fluxer gives the
+        thread the id of the message that opened it, and that message came from the
+        parent channel, so the operator's own next command there is the natural way
+        to reach it; it just has to address the thread's session.
+
+        ``/stop`` is the plain case. The goal-control commands (``/goal status``,
+        ``/goal pause``, ``/subgoal add ...``) have the same reach problem once a
+        ``/goal`` kickoff owns a thread. They fall back to the goal's own container
+        link, because a goal outlives a turn: pausing it ends its turn, and
+        ``/goal resume`` has to find the thread with no live turn to point at it. A
+        command that starts a NEW goal is deliberately excluded: retargeting it would
+        replace the goal already running instead of starting a second one.
+        """
+        content = str(data.get("content") or "").lstrip()
+        if not content.startswith("/"):
+            return None
+        name = content.split(maxsplit=1)[0][1:].split("@", 1)[0].lower()
+        goal_control = _addresses_active_goal(content)
+        if name != "stop" and not goal_control:
+            # Only a command that acts on the running turn (or on the goal that turn
+            # is serving) is retargeted; /new, /title and the rest act on the
+            # session they are typed into and keep their channel semantics.
+            return None
+        user_id = _author_id_from_data(data)
+        if not user_id:
+            return None
+        # A saved goal identifies its session more precisely than the live-turn
+        # index: this user may be working in another thread while the goal waits.
+        target = self._goal_thread_for(channel_id, user_id) if goal_control else None
+        if not target:
+            target = self._active_auto_thread_for_user(str(channel_id), user_id)
+        if _goal_control_ends_goal(content):
+            # Resolve BEFORE forgetting: the ending command itself still has to reach
+            # the goal's session, and a paused goal has no live turn to point at it.
+            # Only the commands that follow the ending one fall back to the channel.
+            self._forget_goal_thread(channel_id, user_id)
+        if target:
+            logger.info(
+                "Fluxer parent-channel /%s routed to the thread it belongs to", name
+            )
+        elif self._active_auto_threads.get((str(channel_id), user_id)):
+            logger.info(
+                "Fluxer parent-channel /%s left on the channel: "
+                "%d active threads, none unambiguous",
+                name, len(self._active_auto_threads[(str(channel_id), user_id)]),
+            )
+        return target
 
     def _pin_turn_anchor(self, chat_id: str, metadata=None) -> None:
         """Remember only the executing event or an explicit trigger."""
@@ -2263,6 +2902,10 @@ class FluxerAdapter(BasePlatformAdapter):
         self._known_channel_ids.add(thread_id)
         if parent_chat_id:
             self._thread_parents[thread_id] = str(parent_chat_id)
+        # This thread now exists, so it is no longer waiting to be created, and it
+        # is by definition one this adapter opened.
+        self._threads_pending.pop(thread_id, None)
+        self._remember_thread_owner(thread_id, True)
         # A thread this adapter created continues a conversation the bot was
         # already addressed in, so ordinary follow-ups in it belong to the bot.
         # Strict mention mode opts out and keeps requiring a fresh mention.
@@ -2270,141 +2913,214 @@ class FluxerAdapter(BasePlatformAdapter):
             self._remember_mentioned_thread(thread_id)
         return thread_id
 
-    async def _recover_thread_for_anchor(
-        self, chat_id: str, message_id: str
-    ) -> Optional[Dict[str, Any]]:
-        """Fetch the thread another actor already opened for this anchor message.
-
-        The Fluxer message object embeds the thread started from it, so the
-        create-race loser can adopt the winner's thread instead of dropping the
-        turn back to the parent channel. ``None`` keeps the channel fallback.
-        """
-        if not message_id:
-            return None
-        try:
-            data = await self._request(
-                "GET",
-                f"/channels/{_quote_id(chat_id)}/messages/{_quote_id(str(message_id))}",
-                warn_on_error=False,
-            )
-        except Exception as exc:
-            logger.debug(
-                "Fluxer anchor fetch failed for %s/%s: %s", chat_id, message_id, exc
-            )
-            return None
-        thread = (data or {}).get("thread")
-        if not isinstance(thread, dict):
-            return None
-        if not str(thread.get("id") or "").strip():
-            return None
-        return thread
-
     async def _start_thread_from_message(self, chat_id: str, message_id: str) -> Optional[str]:
         """Best-effort thread start from ``message_id``; ``None`` keeps the channel.
 
-        Thread creation must never cost a reply, so any failure falls back to the
-        parent channel and the message still lands. A thread already opened for
-        this (chat, message) pair is reused, so one turn's progress bubble and its
-        final reply share a thread rather than creating two.
+        Thread creation must never cost a reply, so a failure that leaves no thread
+        behind falls back to the parent channel and the message still lands. A
+        thread already opened for this (chat, message) pair is reused, so one
+        turn's progress bubble and its final reply share a thread rather than
+        creating two -- across interleaved sends, and across a restart, when the
+        thread exists on the server but this process no longer remembers it.
         """
         key = (str(chat_id), str(message_id))
-        existing = self._threads_by_anchor.get(key)
-        if existing:
-            return existing
-        # Two-phase naming, same as Discord: the placeholder comes from the message
-        # that triggered the turn; the thread is renamed to the session title as
-        # soon as the session has one. The title is usually already there (the
-        # titler runs early in the turn, the thread is opened at send time), in
-        # which case the thread is born with its final name and no rename follows.
-        placeholder = _derive_auto_thread_name(self._inbound_text_by_message.get(str(message_id), ""))
-        author_id = self._inbound_author_by_message.get(str(message_id)) or None
-        title = await asyncio.to_thread(self._session_title_for_chat, str(chat_id), author_id)
-        thread_name = _collapse_thread_name(title or "") or placeholder
-        try:
-            data = await self.create_thread(
-                str(chat_id), thread_name, message_id=str(message_id)
-            )
-        except Exception as exc:
-            if not _is_thread_already_created_error(exc):
-                logger.debug("Fluxer thread start failed for %s/%s: %s", chat_id, message_id, exc)
-                return None
-            # A second adapter process (e.g. the voice supervisor) created this
-            # thread first; adopt it rather than replying in the parent channel.
-            data = await self._recover_thread_for_anchor(chat_id, message_id)
-            if data is None:
-                logger.debug(
-                    "Fluxer thread start raced for %s/%s and the anchor fetch failed",
-                    chat_id, message_id,
-                )
-                return None
-        thread_id = self._remember_thread_id(data, chat_id)
-        if thread_id:
-            self._threads_by_anchor[key] = thread_id
-            self._threads_by_anchor.move_to_end(key)
-            while len(self._threads_by_anchor) > self._threads_by_anchor_max:
-                self._threads_by_anchor.popitem(last=False)
-            created_name = str((data or {}).get("name") or thread_name)
-            self._record_auto_thread(chat_id, thread_id, created_name, author_id)
-            if created_name != placeholder:
-                self._note_renamed_thread(thread_id, created_name)
-            if not title:
-                self._schedule_title_rename(chat_id, thread_id, created_name, author_id)
-        return thread_id
-
-    async def _start_thread_session_from_message(
-        self, chat_id: str, message_id: str, text: str, author_id: Optional[str] = None
-    ) -> Optional[str]:
-        """Ingest-time thread start: one fresh session per mention.
-
-        Creates the turn's thread the moment the trigger message is accepted,
-        BEFORE the gateway resolves the session, and returns the thread id; the
-        caller dispatches the turn on that id. Core then keys the session on
-        the thread (``...:thread:<thread_id>``), and in-thread follow-ups
-        byte-match that key: every mention begins a new conversation instead
-        of continuing the channel's long-lived session, and the auto-title
-        names only this thread. ``None`` keeps the shared channel session
-        (and the send-time auto-thread path) as the fallback.
-        """
-        key = (str(chat_id), str(message_id))
-        existing = self._threads_by_anchor.get(key)
-        if existing:
-            return existing
-        placeholder = _derive_auto_thread_name(text)
-        try:
-            data = await self.create_thread(
-                str(chat_id), placeholder, message_id=str(message_id)
-            )
-        except Exception as exc:
-            if not _is_thread_already_created_error(exc):
-                logger.debug(
-                    "Fluxer ingest thread start failed for %s/%s: %s", chat_id, message_id, exc
-                )
-                return None
-            # A second adapter process (e.g. the voice supervisor) created the
-            # ingest thread first; adopt it so the session still keys on the
-            # thread instead of the shared channel session.
-            data = await self._recover_thread_for_anchor(chat_id, message_id)
-            if data is None:
-                logger.debug(
-                    "Fluxer ingest thread start raced for %s/%s and the anchor fetch failed",
-                    chat_id, message_id,
-                )
-                return None
-        thread_id = self._remember_thread_id(data, chat_id)
-        if not thread_id:
+        # An anchor this adapter recorded as a command never opens a thread: the
+        # command addresses the turn already running in that chat, and a thread on
+        # its own message id would key a container with no session behind it.
+        if key in self._no_thread_anchors:
             return None
-        self._threads_by_anchor[key] = thread_id
-        self._threads_by_anchor.move_to_end(key)
-        while len(self._threads_by_anchor) > self._threads_by_anchor_max:
-            self._threads_by_anchor.popitem(last=False)
-        created_name = str((data or {}).get("name") or placeholder)
-        # The turn's session is keyed on the thread, so title lookups and
-        # ``/title`` renames must address the thread id, not the parent.
-        self._record_auto_thread(str(thread_id), thread_id, created_name, author_id)
-        self._schedule_title_rename(str(thread_id), thread_id, created_name, author_id)
-        return thread_id
+        existing = self._threads_by_anchor.get(key)
+        if existing:
+            return existing
+        async with self._thread_creation_slot(key):
+            existing = self._threads_by_anchor.get(key)
+            if existing:
+                return existing
+            # A creator ahead of us may have chosen parent fallback while this
+            # caller was waiting. Do not undo that decision with a second POST.
+            logical_chat = str(message_id) if self._threads_pending.get(str(message_id)) == str(chat_id) else str(chat_id)
+            if self._turn_key(logical_chat) in self._turn_thread_disabled or key in self._turn_thread_disabled:
+                return None
+            # Two-phase naming: only the anchor's own session may name its thread.
+            placeholder = _derive_auto_thread_name(self._inbound_text_by_message.get(str(message_id), ""))
+            author_id = self._inbound_author_by_message.get(str(message_id)) or None
+            title = await asyncio.to_thread(self._session_title_for_chat, str(message_id), author_id)
+            thread_name = _collapse_thread_name(title or "") or placeholder
+            adopted = False
+            try:
+                data = await self.create_thread(
+                    str(chat_id), thread_name, message_id=str(message_id)
+                )
+            except Exception as exc:
+                if not _thread_already_exists_for_message(exc):
+                    # AGENTS.md forbids private IDs in logs; report the failure
+                    # class only, never the chat/anchor ids or the response body.
+                    logger.debug(
+                        "Fluxer thread start failed (%s); delivering to the channel",
+                        type(exc).__name__,
+                    )
+                    return None
+                # The refusal names the thread: Fluxer anchors a thread to its
+                # message and gives it that message's id. Adopt it -- falling back
+                # to the channel here is what drops replies out of their thread.
+                adopted = True
+                # Public repo: AGENTS.md forbids private IDs in logs, so the
+                # adoption is recorded without the anchor or thread id.
+                logger.info(
+                    "Fluxer anchor already has a thread; adopting it instead of "
+                    "falling back to the parent channel"
+                )
+                data = {"id": str(message_id)}
+                server_name = await self._fetch_channel_name(str(message_id))
+                if server_name:
+                    data["name"] = server_name
+            if adopted:
+                # A refusal proves existence, not ownership. Read the server before
+                # granting parent admission, mention memory or automatic fallback.
+                thread_id = str(message_id)
+                self._known_channel_ids.add(thread_id)
+                self._threads_pending.pop(thread_id, None)
+                self._remember_channel_kind(thread_id, {"type": 11})
+                self._thread_info_cache.pop(thread_id, None)
+                self._thread_owners.pop(thread_id, None)
+                self._mentioned_threads.pop(thread_id, None)
+                await self._resolve_thread_info(thread_id, expect_thread=True)
+            else:
+                thread_id = self._remember_thread_id(data, chat_id)
+            if thread_id:
+                self._threads_by_anchor[key] = thread_id
+                self._threads_by_anchor.move_to_end(key)
+                while len(self._threads_by_anchor) > self._threads_by_anchor_max:
+                    self._threads_by_anchor.popitem(last=False)
+                created_name = str((data or {}).get("name") or thread_name)
+                self._record_auto_thread(chat_id, thread_id, created_name, author_id)
+                # A guard authorises replacing the server's current name, so it must
+                # be the name this adapter would have written BEFORE any title
+                # rename. For a created thread that is the name just written; for an
+                # adopted one it is the placeholder derived from the anchor message,
+                # which is stable across restarts. ``thread_name`` is wrong here: it
+                # already holds the title when one exists, and comparing a title
+                # against a thread that still carries its placeholder always declines.
+                self._remember_thread_guard(
+                    thread_id, placeholder if adopted else created_name
+                )
+                if created_name != placeholder:
+                    self._note_renamed_thread(thread_id, created_name)
+                # An adopted thread may have kept a stale placeholder from before a
+                # restart, so run the guarded rename even when a title already
+                # exists -- the guard is what keeps a human's name safe, and a
+                # later send only reuses the cached thread without re-checking.
+                if not title or adopted:
+                    # Guard with the placeholder, never with the name an adopted
+                    # thread already carries: there ``created_name`` is the server's
+                    # current name, which a human may have chosen, and the guard is
+                    # exactly what authorises the overwrite -- so passing it would
+                    # let the session title clobber that human's choice.
+                    self._schedule_title_rename(
+                        str(message_id), thread_id, placeholder if adopted else created_name, author_id
+                    )
+                # Finish title bookkeeping before optional membership can be
+                # cancelled: later sends reuse this already-cached thread.
+                if author_id and self._thread_is_bot_owned(thread_id) is True:
+                    await self._add_thread_member(thread_id, str(author_id))
+            return thread_id
+
+    @contextlib.asynccontextmanager
+    async def _thread_creation_slot(self, key: tuple[str, str]) -> AsyncIterator[None]:
+        """Hold the per-anchor creation lock with the anchor marked in use.
+
+        The mark is taken *before* the lock is awaited, so a send still queued on
+        it pins the lock's entry as well, and released only when the critical
+        section ends. Without the mark the bounded map can evict the lock a send
+        is holding, handing the next send for that anchor a second lock.
+        """
+        users = self._thread_create_lock_users
+        users[key] = users.get(key, 0) + 1
+        try:
+            async with self._thread_create_lock(key):
+                yield
+        finally:
+            remaining = users.get(key, 1) - 1
+            if remaining > 0:
+                users[key] = remaining
+            else:
+                users.pop(key, None)
+                # The map may have overshot its bound while every candidate was
+                # busy (eviction skips marked anchors), so trim it here as marks
+                # are released. Without this the extra idle locks live until some
+                # later new anchor happens to arrive.
+                self._evict_idle_thread_create_locks()
+
+    def _thread_create_lock(self, key: tuple[str, str]) -> asyncio.Lock:
+        """A stable per-anchor creation lock, bounded like the anchor map."""
+        lock = self._thread_create_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_create_locks[key] = lock
+            self._evict_idle_thread_create_locks()
+        return lock
+
+    def _evict_idle_thread_create_locks(self) -> None:
+        """Drop the oldest idle per-anchor locks until the map is within its bound.
+
+        The map is insertion-ordered, so a bound that evicts purely on age can drop
+        the lock a send is still holding (or waiting on): the next send for that
+        anchor then builds a second lock and POSTs a second thread -- the duplicate
+        this lock exists to prevent. Anchors with a send in flight are skipped, so
+        the map may overshoot its bound while every candidate is busy and shrinks
+        again as those sends finish.
+        """
+        for key in list(self._thread_create_locks):
+            if len(self._thread_create_locks) <= self._threads_by_anchor_max:
+                return
+            if key in self._thread_create_lock_users:
+                continue
+            self._thread_create_locks.pop(key, None)
 
     # ── session-title naming for a thread this adapter opened ───────────────────
+
+    def _remember_thread_guard(self, thread_id: str, name: str) -> None:
+        """Record the name this adapter wrote to a thread, as a rename guard.
+
+        Kept apart from the label maps on purpose: a label is what the thread is
+        called, while a guard is the authorisation to replace it. An adopted
+        thread's current name may be a human's, so only names this adapter itself
+        applied belong here.
+        """
+        tid = str(thread_id)
+        if not tid:
+            return
+        self._auto_thread_guards[tid] = str(name or "")
+        self._auto_thread_guards.move_to_end(tid)
+        while len(self._auto_thread_guards) > 1000:
+            self._auto_thread_guards.popitem(last=False)
+
+    def _thread_rename_guard(self, thread_id: str) -> Optional[str]:
+        """The name this adapter last wrote to ``thread_id``, or ``None``."""
+        guard = self._auto_thread_guards.get(str(thread_id))
+        return guard or None
+
+    async def _add_thread_member(self, thread_id: str, user_id: str) -> None:
+        """Best-effort add of a guild member to a thread this adapter opened.
+
+        Fluxer threads are member-scoped and do not inherit the author of the
+        message the thread was started from (unlike Discord, where the anchor's
+        author is implicitly a member). Adding the author keeps the reply thread
+        visible to the person who triggered the turn. The overall budget includes
+        HTTP attempts and rate-limit sleeps; ordinary failures must not abort
+        delivery, but caller cancellation still propagates.
+        """
+        try:
+            await asyncio.wait_for(
+                self._request(
+                    "PUT",
+                    f"/channels/{thread_id}/thread-members/{user_id}",
+                    warn_on_error=False,
+                ),
+                timeout=_THREAD_MEMBER_ADD_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug("Fluxer thread member add failed; continuing delivery")
 
     def _record_auto_thread(
         self, chat_id: str, thread_id: str, name: str, user_id: Optional[str] = None
@@ -2421,6 +3137,10 @@ class FluxerAdapter(BasePlatformAdapter):
         self._auto_thread_by_session.move_to_end(session_key)
         while len(self._auto_thread_by_session) > 1000:
             self._auto_thread_by_session.popitem(last=False)
+        # A thread recorded here was named by this adapter, so that name is also its
+        # rename guard. The adoption path overrides it afterwards: there the label is
+        # the server's existing name, which may be a human's.
+        self._remember_thread_guard(tid, label)
 
     def auto_thread_info_for_chat(self, chat_id: str) -> Optional[tuple[str, str]]:
         """``(thread_id, name)`` of the thread this adapter opened for ``chat_id``, if any."""
@@ -2466,10 +3186,20 @@ class FluxerAdapter(BasePlatformAdapter):
             if not owner or owner == user_key:
                 return entry
         if candidates:
-            logger.debug(
-                "Fluxer /title rename skipped: %d auto-thread(s) in channel %s and none for user %s",
-                len(candidates), chat_key, user_id,
-            )
+            logger.info('Fluxer /title rename skipped: %d auto-thread(s), none attributable to this session', len(candidates))
+        return None
+
+    def _cached_auto_thread_name(self, thread_id: str) -> Optional[str]:
+        """The placeholder this adapter gave ``thread_id``, if it still remembers it."""
+        tid = str(thread_id or "")
+        if not tid:
+            return None
+        for _chat, (cached_id, name) in self._auto_thread_by_chat.items():
+            if str(cached_id) == tid:
+                return str(name or "")
+        for _session, (cached_id, name) in self._auto_thread_by_session.items():
+            if str(cached_id) == tid:
+                return str(name or "")
         return None
 
     def _session_title_for_chat(self, chat_id: str, user_id: Optional[str] = None) -> Optional[str]:
@@ -2485,6 +3215,13 @@ class FluxerAdapter(BasePlatformAdapter):
         deliberately: it is a slice of the triggering message, i.e. what the
         placeholder already says. Acquisition, reads and normalization are all
         best-effort: optional naming must never prevent message delivery.
+
+        A miss is logged at INFO without private identifiers or title text. A thread is named
+        from the session keyed on its ANCHOR message id, so a not-yet-created
+        session row is the ordinary case for the first seconds of a turn -- the
+        caller keeps the placeholder and polls. Logging it is what distinguishes
+        that from a lookup that resolved the wrong container and produced a wrong
+        name with no trace.
         """
         try:
             store = self._get_session_store()
@@ -2496,13 +3233,19 @@ class FluxerAdapter(BasePlatformAdapter):
                 user_id=str(user_id) if user_id else None,
             )
             if not session_id:
+                logger.info('Fluxer no session title: no session row yet')
                 return None
-            if store.get_session_title_source(session_id) not in _TITLE_RENAME_SOURCES:
+            source = store.get_session_title_source(session_id)
+            if source not in _TITLE_RENAME_SOURCES:
+                logger.info('Fluxer no session title: source is not a user or model title')
                 return None
             title = store.get_session_title(session_id)
             return str(title).strip() or None
         except Exception as exc:
-            logger.debug("Fluxer session title lookup failed (%s)", type(exc).__name__)
+            # No identifiers and no exception text: this runs on the naming path of
+            # a possibly-private channel, and the store's own failure is already
+            # reported by whoever opened it.
+            logger.info("Fluxer session title lookup failed (%s)", type(exc).__name__)
             return None
 
     def _session_origin_for_key(self, session_key: str) -> Optional[tuple[str, str]]:
@@ -2611,7 +3354,9 @@ class FluxerAdapter(BasePlatformAdapter):
 
         Best-effort by design: a session that never gets a title, or a thread a
         human renamed in the meantime (declined by the placeholder guard), simply
-        keeps the name it has.
+        keeps the name it has. Every way out of this loop that leaves the thread
+        under its placeholder says so at INFO with the reason, not private ids -- a
+        silently unnamed thread was previously indistinguishable from a named one.
         """
         deadline = time.monotonic() + _TITLE_RENAME_WINDOW_SECONDS
         while True:
@@ -2622,14 +3367,15 @@ class FluxerAdapter(BasePlatformAdapter):
                         thread_id, title, only_if_current_name=placeholder or None
                     )
                 except Exception as exc:
-                    logger.debug("Fluxer title rename failed for %s: %s", thread_id, exc)
+                    logger.info('Fluxer thread not renamed from session title (%s)', type(exc).__name__)
                     return
                 if applied:
-                    logger.info(
-                        "Fluxer thread %s named from session title %r", thread_id, title
-                    )
+                    logger.info('Fluxer thread named from session title')
+                else:
+                    logger.info('Fluxer thread not renamed: it no longer carries the placeholder (renamed by hand?)')
                 return
             if time.monotonic() >= deadline:
+                logger.info('Fluxer thread keeps its placeholder: no session title after %.0fs', _TITLE_RENAME_WINDOW_SECONDS)
                 return
             await asyncio.sleep(_TITLE_RENAME_POLL_INTERVAL)
 
@@ -2650,23 +3396,58 @@ class FluxerAdapter(BasePlatformAdapter):
             asyncio.run_coroutine_threadsafe(coro, loop)
         except Exception as exc:
             coro.close()
-            logger.debug("Fluxer /title rename could not be scheduled: %s", exc)
+            logger.debug('Fluxer /title rename could not be scheduled (%s)', type(exc).__name__)
 
     async def _rename_thread_for_session(self, session_key: str, title: str) -> None:
-        origin = await asyncio.to_thread(self._session_origin_for_key, str(session_key))
-        if not origin:
+        """Rename the thread a ``/title`` belongs to.
+
+        Two id spaces meet here: the auto-thread maps are keyed on the PARENT
+        channel, while a thread-keyed session stores the THREAD id as its
+        ``chat_id``. Joining them on the session row's chat_id is why ``/title``
+        never reached a thread. A thread-keyed session names its thread in the key
+        itself, so it is read from there and the map join is skipped entirely --
+        which also makes the rename work in a process that never created the thread
+        (the maps are process-lifetime only). A channel-keyed session keeps the
+        per-user map join, including its refusal to rename someone else's thread.
+        """
+        thread_id, guard = await asyncio.to_thread(
+            self._resolve_title_rename_target, str(session_key)
+        )
+        if not thread_id:
             return
-        entry = self._auto_thread_for_session(origin[0], origin[1])
-        if not entry:
-            return
-        thread_id, initial_name = entry
         try:
-            applied = await self.rename_thread(thread_id, title, only_if_current_name=initial_name or None)
+            applied = await self.rename_thread(
+                thread_id, title, only_if_current_name=guard or None
+            )
         except Exception as exc:
-            logger.debug("Fluxer /title rename failed for %s: %s", thread_id, exc)
+            logger.info('Fluxer /title rename failed (%s)', type(exc).__name__)
             return
         if applied:
-            logger.info("Fluxer thread %s named from /title", thread_id)
+            logger.info('Fluxer thread named from /title')
+
+    def _resolve_title_rename_target(self, session_key: str) -> tuple[str, str]:
+        """``(thread_id, placeholder_guard)`` for a ``/title`` rename, or ``("", "")``.
+
+        A thread-keyed session names its container in the key, so the thread is
+        taken from there and the guard is whatever placeholder this process still
+        remembers (``""`` after a restart, which leaves the rename unguarded: an
+        explicit ``/title`` must land). A channel-keyed session is resolved through
+        the auto-thread maps, which is where the participant-scoped lookup and its
+        deliberate refusal to rename another person's thread live.
+        """
+        key = str(session_key or "").strip()
+        thread_id = _thread_id_from_session_key(key, str(self.platform.value))
+        if thread_id:
+            return thread_id, (self._thread_rename_guard(thread_id) or "")
+        origin = self._session_origin_for_key(key)
+        if not origin:
+            logger.info('Fluxer /title rename skipped: no session origin')
+            return "", ""
+        entry = self._auto_thread_for_session(origin[0], origin[1])
+        if not entry:
+            logger.info('Fluxer /title rename skipped: no thread attributable to this session')
+            return "", ""
+        return str(entry[0]), (self._thread_rename_guard(str(entry[0])) or "")
 
     async def _fetch_channel_name(self, channel_id: str) -> Optional[str]:
         """Current server-side name of a channel or thread, else ``None``."""
@@ -2675,7 +3456,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 "GET", f"/channels/{_quote_id(channel_id)}", warn_on_error=False
             )
         except Exception as exc:
-            logger.debug("Fluxer channel lookup failed for %s: %s", channel_id, exc)
+            logger.debug('Fluxer channel lookup failed (%s)', type(exc).__name__)
             return None
         if isinstance(data, Mapping):
             return str(data.get("name") or "")
@@ -2691,6 +3472,380 @@ class FluxerAdapter(BasePlatformAdapter):
             if cached_id == tid:
                 self._auto_thread_by_session[session_key] = (cached_id, name)
 
+
+    async def _fetch_thread_info(self, thread_id: str) -> Dict[str, Any]:
+        """Read a channel's parent, owner and kind from the API.
+
+        Fluxer returns a thread as a channel whose ``parent_id`` is the channel it
+        hangs under; the thread's creator is the message author, so a thread the
+        bot opened can be told apart from one a human created. ``type`` is the same
+        channel-type integer ``_chat_type`` reads. The id itself is the anchor
+        message id, which the caller already knows, so only these fields are read.
+        """
+        data = await self._request("GET", f"/channels/{_quote_id(thread_id)}", warn_on_error=False)
+        info: Dict[str, Any] = {}
+        if isinstance(data, Mapping):
+            if data.get("type") is not None:
+                info["type"] = data["type"]
+            parent = data.get("parent_id") or data.get("parent_chat_id")
+            if parent:
+                info["parent_id"] = str(parent)
+            owner = data.get("owner_id") or data.get("ownerId")
+            if owner is not None:
+                info["owner_id"] = str(owner)
+        return info
+
+    def _remember_channel_kind(self, channel_id: str, info: Mapping[str, Any]) -> None:
+        """Cache a channel id's kind from an API read, bounded like the other maps."""
+        cid = str(channel_id or "").strip()
+        if not cid or info.get("type") is None:
+            return
+        self._channel_kinds[cid] = _chat_type(info.get("type"))
+        self._channel_kinds.move_to_end(cid)
+        while len(self._channel_kinds) > self._threads_by_anchor_max:
+            self._channel_kinds.popitem(last=False)
+
+    async def _resolve_channel_kind(self, channel_id: str) -> Optional[str]:
+        """The kind of ``channel_id`` (``thread`` / ``channel`` / ``dm``), or ``None``.
+
+        An event that classifies itself (``channel_type``, or a nested channel
+        object) never reaches here. Fluxer's real MESSAGE_CREATE carries neither, so
+        the kind is learned from the API once and remembered; a lookup that fails
+        returns ``None`` and the caller keeps the event exactly as it arrived rather
+        than guessing "channel" and splitting the session.
+        """
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return None
+        known = self._channel_kinds.get(cid)
+        if known is not None:
+            return known
+        # A thread this adapter opened already names its kind and its parent.
+        if cid in self._thread_parents or self._thread_is_bot_owned(cid) is not None:
+            self._remember_channel_kind(cid, {"type": 11})
+            return "thread"
+        if self._threads_pending.get(cid):
+            return "thread"
+        info = await self._resolve_thread_info(cid)
+        if info.get("type") is None:
+            return None
+        return self._channel_kinds.get(cid)
+
+    async def _resolve_thread_info(self, thread_id: str, *, expect_thread: bool = False) -> Dict[str, Any]:
+        """Cached ``_fetch_thread_info``; a failed lookup is never cached.
+
+        ``expect_thread`` states that the caller already knows the channel is a
+        thread (its message arrived in one). Only then is a parent recorded when the
+        API read omits ``type``: the plain kind-resolution path must not mistake a
+        text channel's category for a parent channel.
+        """
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return {}
+        cached = self._thread_info_cache.get(tid)
+        if cached is not None:
+            return cached
+        try:
+            info = await self._fetch_thread_info(tid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A lookup failure must not invent a parent, and must not cost the
+            # message: leave the thread exactly as it arrived and try again later.
+            logger.debug("Fluxer thread info lookup failed (%s)", type(exc).__name__)
+            return {}
+        if not isinstance(info, Mapping):
+            return {}
+        info = dict(info)
+        # The kind comes first: a thread this adapter did not open must be decided
+        # BEFORE its parent is recorded, or an unknown-owner thread would inherit
+        # the parent channel's hard allowlist the moment the parent is cached.
+        self._remember_channel_kind(tid, info)
+        owner = info.get("owner_id")
+        owned = self._thread_is_bot_owned(tid)
+        if owner is not None and self.bot_user_id is not None:
+            owned = str(owner) == str(self.bot_user_id)
+            self._thread_owners[tid] = owned
+            # A thread this adapter opened is one the bot was addressed in, so its
+            # ordinary follow-ups belong to the bot -- the same rule the create path
+            # applies. Learning it here is what keeps a cold restart from turning the
+            # bot's own thread into a mention-gated drop zone.
+            if owned and not self._strict_mention:
+                self._remember_mentioned_thread(tid)
+        # The parent is recorded for a THREAD only, and only when the API read says
+        # the channel is one. This method is also reached from channel *kind*
+        # resolution, where ``parent_id`` is a category rather than a parent
+        # channel; caching that in the map the thread fallbacks read would send a
+        # fallback to a category. Inheritance of the parent's admission rules is a
+        # separate decision, gated on confirmed ownership in
+        # ``_should_process_message``.
+        parent = info.get("parent_id")
+        known_thread = expect_thread or self._channel_kinds.get(tid) == "thread"
+        if parent and known_thread:
+            self._thread_parents[tid] = str(parent)
+        elif known_thread:
+            self._thread_parents.pop(tid, None)
+        self._thread_info_cache[tid] = info
+        # Bounded like the other per-adapter caches: a long-lived process must not
+        # grow one entry per thread it has ever seen.
+        if len(self._thread_info_cache) > self._threads_by_anchor_max:
+            self._thread_info_cache.pop(next(iter(self._thread_info_cache)), None)
+        return info
+
+    def _remember_thread_owner(self, thread_id: str, owned: bool) -> None:
+        """Record whether ``thread_id`` is a thread this adapter opened."""
+        tid = str(thread_id or "").strip()
+        if tid:
+            self._thread_owners[tid] = bool(owned)
+
+    def _remember_no_thread_anchor(self, chat_id: str, anchor: str) -> None:
+        """Mark ``(chat_id, anchor)`` as a turn that must never open a thread.
+
+        A text command addresses the turn already running in its chat, so the
+        container it resolves to is that chat -- not a thread opened on the
+        command's own message id. The anchor is recorded because the typing
+        indicator and the reply both derive their container from the turn anchor,
+        and each would otherwise open a thread of its own for the command.
+        """
+        key = (str(chat_id or ""), str(anchor or ""))
+        if not key[0] or not key[1]:
+            return
+        self._no_thread_anchors.add(key)
+        while len(self._no_thread_anchors) > self._threads_by_anchor_max:
+            self._no_thread_anchors.pop()
+
+    def _remember_dead_container(self, container_id: str, fallback: str) -> None:
+        """Redirect every later send for a deleted container to ``fallback``.
+
+        A deleted thread's id never comes back, so recording the redirect is what
+        keeps the rest of the turn (and the typing indicator) from re-addressing
+        the same missing thread and failing.
+        """
+        cid = str(container_id or "").strip()
+        target = str(fallback or "").strip()
+        if not cid or not target or cid == target:
+            return
+        self._dead_containers[cid] = target
+        while len(self._dead_containers) > self._threads_by_anchor_max:
+            self._dead_containers.pop(next(iter(self._dead_containers)), None)
+
+    def _thread_is_bot_owned(self, thread_id: str) -> Optional[bool]:
+        """Whether ``thread_id`` is the bot's own thread, or ``None`` if unknown."""
+        return self._thread_owners.get(str(thread_id or ""))
+
+    async def _resolve_thread_source(
+        self, data: Dict[str, Any], channel_id: str, chat_type: str
+    ) -> tuple[str, str, Optional[str], Optional[str]]:
+        """Normalize an inbound message to one routing contract.
+
+        Returns ``(chat_id, chat_type, parent_chat_id, pending_parent)``.
+
+        A message that arrives in a thread is keyed on that thread's own id in the
+        ``chat_id`` slot with no thread slot -- the shape the host derives for a
+        platform whose threads are separate chat containers (Discord), and the shape
+        this deployment's persisted Fluxer thread sessions already use. The parent
+        channel travels in ``parent_chat_id`` for admission and profile routing.
+
+        A channel message that will open a thread is keyed on the anchor message id
+        -- the id Fluxer will give the thread -- so the turn that opens a thread and
+        every follow-up inside it derive ONE session key. The thread itself is not
+        created here: creating it is a send-time decision, and a turn that never
+        delivers must not leave an empty thread behind. ``pending_parent`` names the
+        channel the thread must be created under when the first send happens, and is
+        only registered once the message has been admitted.
+        """
+        if chat_type == "dm":
+            return channel_id, chat_type, None, None
+        if chat_type == "thread":
+            # Parent/owner come from the create that opened the thread, or are read
+            # back once after a restart; an unresolvable thread keeps its own id.
+            # The parent is reported whatever the owner is -- the host uses it for
+            # profile routing and branching -- while inheritance of the parent's
+            # admission rules stays gated on confirmed ownership in
+            # ``_should_process_message``.
+            parent = self._thread_parents.get(str(channel_id))
+            if parent is None:
+                info = await self._resolve_thread_info(channel_id, expect_thread=True)
+                parent = info.get("parent_id")
+            return channel_id, chat_type, (str(parent) if parent else None), None
+        if not self._thread_replies_enabled_for(channel_id):
+            return channel_id, chat_type, None, None
+        # A plain-text command addresses the turn already running in this chat, so
+        # it keeps the channel's session: auto-threading it would key it on the
+        # command's own message id and the stop would never reach its target. The
+        # anchor is recorded as never-threadable so the typing indicator and the
+        # reply -- which both resolve their container from the turn anchor -- do not
+        # open a thread on the command's own message either.
+        if _is_text_command(str(data.get("content") or "")):
+            # A command that starts a session of its own owns the container it was
+            # typed in, exactly like an ordinary message. Its kickoff turn keeps the
+            # command's message id as the turn anchor and Fluxer gives the thread
+            # that anchor's id, so keying the command on the anchor is what makes the
+            # thread the SESSION's container: the kickoff, every continuation turn,
+            # the typing indicator and the judge's notices all resolve to it.
+            # Keying it on the channel instead split one goal across two id spaces --
+            # the kickoff threaded its own message, then every anchorless
+            # continuation turn fell back to the parent channel, so the agent lost
+            # the thread partway through the goal.
+            if _starts_own_session(str(data.get("content") or "")):
+                anchor = str(data.get("id") or "").strip()
+                if not anchor:
+                    return channel_id, chat_type, None, None
+                # Link the goal to the container it just claimed. The link has to
+                # outlive this turn -- a paused goal is resumed from the parent
+                # channel long after the kickoff turn ended.
+                self._remember_goal_thread(
+                    channel_id, _author_id_from_data(data), anchor
+                )
+                if len(self._threads_pending) > self._threads_by_anchor_max:
+                    self._threads_pending.pop(next(iter(self._threads_pending)), None)
+                return anchor, "thread", str(channel_id), str(channel_id)
+            # A parent-channel /stop addresses the turn this user has running in a
+            # thread -- that turn's session is keyed on the thread, so the channel's
+            # own key would cancel nothing. Other commands keep the channel session.
+            active_thread = self._command_targets_active_thread(data, channel_id)
+            if active_thread:
+                return active_thread, "thread", str(channel_id), None
+            anchor = str(data.get("id") or "").strip()
+            if anchor:
+                self._remember_no_thread_anchor(channel_id, anchor)
+            return channel_id, chat_type, None, None
+        anchor = str(data.get("id") or "").strip()
+        if not anchor:
+            return channel_id, chat_type, None, None
+        # Bounded: a channel that never delivers must not leak one entry per message.
+        if len(self._threads_pending) > self._threads_by_anchor_max:
+            self._threads_pending.pop(next(iter(self._threads_pending)), None)
+        return anchor, "thread", str(channel_id), str(channel_id)
+
+    def _classify_untyped_event(self, channel_id: str) -> Optional[str]:
+        """Kind of ``channel_id`` from state already in hand, else ``None``.
+
+        Fluxer's own MESSAGE_CREATE payload carries no ``channel_type`` and no nested
+        channel object, so a raw event cannot classify itself. Everything the adapter
+        has *learned* about the id -- a thread it opened, a thread it is about to
+        open, a kind a previous lookup recorded -- decides it here with no I/O.
+        """
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return None
+        known = self._channel_kinds.get(cid)
+        if known is not None:
+            return known
+        if cid in self._thread_parents or self._thread_is_bot_owned(cid) is not None:
+            return "thread"
+        if self._threads_pending.get(cid):
+            return "thread"
+        return None
+
+    def _typing_target_sync(self, chat_id: str, metadata=None) -> tuple[str, bool]:
+        """``(container, needs_creation)`` for a typing indicator.
+
+        A turn whose session is a thread delivers into that thread, so the indicator
+        has to refresh the thread -- a parent-channel indicator is what a user
+        watching the thread sees as "nothing happening". A prospective thread that
+        does not exist yet reports ``needs_creation``; the caller opens it first.
+
+        Precedence matches the delivery resolver: an explicit container wins, then a
+        container this adapter already knows, then the prospective thread this turn
+        will open, then the caller's chat id.
+        """
+        cid = str(chat_id or "")
+        if not cid:
+            return "", False
+        explicit = str((metadata or {}).get("thread_id") or "").strip()
+        if explicit:
+            return explicit, False
+        # Automatic redirects cannot override a caller's explicit destination.
+        redirect = self._dead_containers.get(cid)
+        if redirect:
+            return str(redirect), False
+        # Already a container of its own: a thread the adapter opened, or a thread
+        # whose parent/owner is known. Post straight into it.
+        if cid in self._thread_parents or self._thread_is_bot_owned(cid) is not None:
+            return cid, False
+        # The chat id IS a not-yet-created thread's anchor: the thread to open is
+        # this container, under the parent recorded when the message was admitted.
+        if self._threads_pending.get(cid):
+            return cid, True
+        # A channel: the thread this turn will deliver into, if thread replies apply.
+        anchor = self._turn_key(cid, metadata=metadata)[1]
+        if not anchor:
+            return cid, False
+        existing = self._threads_by_anchor.get((cid, anchor))
+        if existing:
+            return existing, False
+        if self._no_thread_anchors and (cid, anchor) in self._no_thread_anchors:
+            return cid, False
+        if self._threads_pending.get(cid) == anchor or self._thread_replies_enabled_for(cid):
+            return anchor, True
+        return cid, False
+
+    async def _typing_target(self, chat_id: str, metadata=None) -> str:
+        """The container a typing indicator for this turn belongs in."""
+        target, needs_creation = self._typing_target_sync(chat_id, metadata)
+        if not needs_creation:
+            return target or str(chat_id)
+        turn_key = self._turn_key(chat_id, metadata=metadata)
+        if turn_key in self._turn_thread_disabled:
+            return str(self._threads_pending.get(target) or self._threads_pending.get(str(chat_id)) or chat_id)
+        parent = (
+            self._threads_pending.get(target)
+            or self._threads_pending.get(str(chat_id))
+            or str(chat_id)
+        )
+        created = await self._start_thread_from_message(str(parent), target)
+        if not created:
+            self._disable_turn_thread(chat_id, metadata=metadata)
+        # A thread that could not be opened is not a container: refresh the parent
+        # channel rather than posting a typing indicator at a channel that is not
+        # there (the prospective id names a thread that does not exist yet).
+        return created or str(parent)
+
+    async def _resolve_thread_container(
+        self, chat_id: str, metadata=None, session_key: Optional[str] = None
+    ) -> str:
+        """The container a non-message operation (approval, confirm) belongs in.
+
+        An explicit ``thread_id`` wins. A container delivery already found deleted
+        is redirected to its parent. Otherwise a session keyed on a thread names
+        its container in the key itself, so an approval prompt posted while a
+        thread-keyed turn is waiting for input lands in that thread -- and a thread
+        that does not exist yet is created under its parent first. A creation that
+        fails falls back to the parent channel: aiming the prompt at a container
+        that is not there 404s, and the waiting turn can then never be answered.
+        """
+        explicit = str((metadata or {}).get("thread_id") or "").strip()
+        if explicit:
+            return explicit
+        redirect = self._dead_containers.get(str(chat_id))
+        if redirect:
+            return str(redirect)
+        candidate = _thread_id_from_session_key(session_key, str(self.platform.value))
+        if candidate:
+            redirect = self._dead_containers.get(str(candidate))
+            if redirect:
+                return str(redirect)
+            pending_parent = self._threads_pending.get(candidate)
+            if pending_parent:
+                if self._turn_key(candidate) in self._turn_thread_disabled:
+                    return str(pending_parent)
+                created = await self._start_thread_from_message(str(pending_parent), candidate)
+                if not created:
+                    self._disable_turn_thread(candidate)
+                # The parent is where the prompt has to land when the thread could
+                # not be opened: a prospective id names a channel that does not exist.
+                return created or str(pending_parent)
+            return candidate
+        pending_parent = self._threads_pending.get(str(chat_id))
+        if pending_parent:
+            if self._turn_key(chat_id) in self._turn_thread_disabled:
+                return str(pending_parent)
+            created = await self._start_thread_from_message(str(pending_parent), str(chat_id))
+            if not created:
+                self._disable_turn_thread(chat_id)
+            return created or str(pending_parent)
+        return str(chat_id)
 
     async def _resolve_outbound_target(
         self,
@@ -2714,66 +3869,73 @@ class FluxerAdapter(BasePlatformAdapter):
         auto_thread_id: Optional[str] = None
         explicit_thread_id = str((metadata or {}).get("thread_id") or "").strip()
         started_thread = False
+        # A container delivery already found deleted is never addressed again: the
+        # redirect is what keeps the rest of the turn in the parent channel instead
+        # of failing against the same missing thread.
+        dead_redirect = self._dead_containers.get(str(chat_id))
         if explicit_thread_id:
             target_chat_id = explicit_thread_id
-        elif (
-            not self._turn_target_is_thread(chat_id)
-            and self._thread_replies_enabled_for(chat_id)
-            and self._turn_key(chat_id, reply_to, metadata) not in self._turn_thread_disabled
-        ):
-            # The gateway sets ``reply_to`` only for a few platforms and supplies
-            # no thread id for Fluxer. Prefer the trigger in hand, then the anchor
-            # pinned when this turn started -- the channel's latest inbound message
-            # can move while a reply is still being produced, and using it here
-            # would split one turn across two threads.
-            anchor = self._turn_key(chat_id, reply_to, metadata)[1]
-            if anchor:
-                new_thread_id = await self._start_thread_from_message(chat_id, anchor)
-                if new_thread_id:
-                    target_chat_id = new_thread_id
-                    auto_thread_id = new_thread_id
-                    started_thread = True
+        elif dead_redirect:
+            target_chat_id = str(dead_redirect)
+        elif str(chat_id) in self._thread_parents or self._thread_is_bot_owned(str(chat_id)) is not None:
+            # The caller's chat id IS a thread this adapter already opened. It has to
+            # count as an auto-chosen container, not a plain channel: a thread opened
+            # earlier in the turn (by the typing indicator or a progress send) can be
+            # deleted before the reply, and only an ``auto_thread_id`` gets the
+            # parent-channel fallback instead of a failed send.
+            target_chat_id = str(chat_id)
+            # Only a thread THIS adapter opened is an automatic destination. A
+            # human-created thread keeps the delivery target but never earns the
+            # parent fallback: knowing a thread's parent is not the same as this
+            # adapter choosing it, and a dead human thread must fail in place
+            # rather than escape into the parent channel.
+            if self._thread_is_bot_owned(str(chat_id)) is True:
+                auto_thread_id = str(chat_id)
+        else:
+            turn_key = self._turn_key(chat_id, reply_to, metadata)
+            anchor = turn_key[1]
+            # A prospective thread: the session container IS the anchor message, and
+            # Fluxer will give the thread that same id, so creating it here is what
+            # puts the reply inside the thread the session was keyed on. A creation
+            # failure still has to deliver, so it falls back to the parent channel.
+            pending_parent = self._threads_pending.get(str(chat_id))
+            if pending_parent:
+                if turn_key in self._turn_thread_disabled:
+                    target_chat_id = str(pending_parent)
                 else:
-                    # Choosing the parent is a turn-level decision, including
-                    # a failed/empty creation response, not just deleted threads.
-                    self._disable_turn_thread(chat_id, reply_to, metadata)
+                    new_thread_id = await self._start_thread_from_message(str(pending_parent), str(chat_id))
+                    if new_thread_id:
+                        target_chat_id = new_thread_id
+                        auto_thread_id = new_thread_id
+                        started_thread = True
+                    else:
+                        self._disable_turn_thread(chat_id, reply_to, metadata)
+                        target_chat_id = str(pending_parent)
+            elif self._thread_replies_enabled_for(chat_id) and turn_key not in self._turn_thread_disabled:
+                # The gateway sets ``reply_to`` only for a few platforms and supplies
+                # no thread id for Fluxer. Prefer the trigger in hand, then the anchor
+                # pinned when this turn started -- the channel's latest inbound message
+                # can move while a reply is still being produced, and using it here
+                # would split one turn across two threads. An anchor this adapter
+                # recorded as a command keeps the channel: a thread opened on the
+                # command's own message keys the reply to a session with no run.
+                if anchor and (chat_id, anchor) not in self._no_thread_anchors:
+                    new_thread_id = await self._start_thread_from_message(chat_id, anchor)
+                    if new_thread_id:
+                        target_chat_id = new_thread_id
+                        auto_thread_id = new_thread_id
+                        started_thread = True
+                    else:
+                        # Choosing the parent is a turn-level decision, including
+                        # a failed/empty creation response, not just deleted threads.
+                        self._disable_turn_thread(chat_id, reply_to, metadata)
         # A thread started from the triggering message already carries the parent
         # context, so a second reference inside it is redundant.
-        if (
-            reply_to and self._reply_to_mode != "off" and not started_thread
-            and not self._reply_anchor_is_thread_starter(chat_id, reply_to)
-        ):
+        if reply_to and self._reply_to_mode != "off" and not started_thread:
             payload["message_reference"] = {"message_id": str(reply_to)}
+        if auto_thread_id and self._thread_is_bot_owned(auto_thread_id) is not True:
+            auto_thread_id = None
         return target_chat_id, payload, auto_thread_id
-
-    def _reply_anchor_is_thread_starter(self, chat_id: str, reply_to) -> bool:
-        """True when ``reply_to`` is the trigger message anchoring thread ``chat_id``.
-
-        A Fluxer thread created from a message renders that message as the
-        thread's system starter, and replying to a system message is rejected
-        (400 ``CANNOT_REPLY_TO_SYSTEM_MESSAGE``). The ingest-time thread path
-        addresses the turn to the thread itself, so the gateway's reply anchor
-        — the trigger's message id — points at exactly that starter. Same
-        failure class Telegram forum topics avoid by dropping the anchor
-        (core's ``_reply_anchor_for_event``).
-        """
-        anchor = str(reply_to or "").strip()
-        if not anchor:
-            return False
-        # A replay outside the live turn's context (delivery recovery) still
-        # knows the pairing: the anchor cache holds (parent, anchor) -> thread.
-        # A reverse hit also proves ``chat_id`` is that ingest-created thread.
-        for (_parent, msg), tid in self._threads_by_anchor.items():
-            if msg == anchor and str(tid) == str(chat_id):
-                return True
-        if not self._turn_target_is_thread(chat_id):
-            return False
-        context = self._turn_context.get()
-        event = context[0] if context else None
-        return bool(
-            event is not None
-            and str(getattr(event, "message_id", "") or "").strip() == anchor
-        )
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:
         """Create a fresh Fluxer thread for a CLI→platform handoff or ``/branch``.
@@ -2842,17 +4004,15 @@ class FluxerAdapter(BasePlatformAdapter):
         if only_if_current_name is not None:
             current = await self._fetch_channel_name(tid)
             if current is None or current.strip() != str(only_if_current_name).strip():
-                logger.debug(
-                    "Fluxer thread %s rename declined: current name %r does not match %r",
-                    tid, current, only_if_current_name,
-                )
+                logger.debug('Fluxer thread rename declined: current name does not match the written guard')
                 return False
         try:
             await self._request("PATCH", f"/channels/{_quote_id(tid)}", json={"name": cleaned})
         except Exception as exc:
-            logger.debug("Fluxer thread rename failed for %s: %s", tid, exc)
+            logger.debug('Fluxer thread rename failed (%s)', type(exc).__name__)
             return False
         self._note_renamed_thread(tid, cleaned)
+        self._remember_thread_guard(tid, cleaned)
         return True
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -2868,18 +4028,40 @@ class FluxerAdapter(BasePlatformAdapter):
         self._pin_turn_anchor(chat_id, metadata)
         if chat_key in self._typing_tasks:
             return
+        # The indicator belongs to the container the turn delivers into, so resolve
+        # it through the same resolver as delivery -- opening the prospective thread
+        # if it does not exist yet, rather than refreshing the parent channel.
+        target = await self._typing_target(chat_id, metadata)
+        # Say whether the indicator uses its own or a routed container at INFO. "No indicator
+        # appeared" was previously untraceable: nothing recorded whether the loop
+        # picked the thread, the parent, or gave up. Logged once per turn, not per
+        # tick, so a long turn does not flood the gateway log.
+        logger.info('Fluxer typing indicator armed for %s', "the turn's own chat" if str(target) == str(chat_id) else "a routed container")
 
         async def _typing_loop() -> None:
+            nonlocal target
             try:
                 while True:
                     try:
-                        await self._request("POST", f"/channels/{_quote_id(chat_id)}/typing", json={})
+                        await self._request("POST", f"/channels/{_quote_id(target)}/typing", json={})
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.debug("Fluxer typing indicator failed for %s: %s", chat_key, exc)
+                        logger.info("Fluxer typing indicator stopped after an error (%s)", type(exc).__name__)
                         return
-                    await asyncio.sleep(8)
+                    await asyncio.sleep(_TYPING_REFRESH_SECONDS)
+                    # Re-resolve on EVERY tick. The turn's container is not fixed
+                    # when the loop starts: the thread may be created (or adopted)
+                    # by the first delivery a few seconds later, and a target read
+                    # once here would keep refreshing the parent channel for the
+                    # rest of the turn -- the indicator in one place, the reply in
+                    # another. The resolver already knows about pending threads,
+                    # explicitly chosen containers and dead-container redirects, so
+                    # the follow-up ticks land where the turn actually delivers.
+                    next_target = await self._typing_target(chat_id, metadata)
+                    if next_target and next_target != target:
+                        logger.info("Fluxer typing indicator for this turn moved to a new container")
+                        target = next_target
             except asyncio.CancelledError:
                 pass
             finally:
@@ -3036,37 +4218,85 @@ class FluxerAdapter(BasePlatformAdapter):
         payload["attachments"] = [attachment]
 
         try:
-            try:
-                data = await self._multipart_request(
-                    "POST",
-                    f"/channels/{_quote_id(target_chat_id)}/messages",
-                    payload=payload,
-                    files=[("files[0]", path, filename)],
-                )
-            except Exception as exc:
-                # Same deleted-thread fallback as text sends: an upload must not
-                # fail just because the thread this adapter chose was removed.
-                if not (auto_thread_id and _is_missing_channel_error(exc)):
-                    raise
-                logger.info(
-                    "Fluxer thread %s is gone; uploading to channel %s instead",
-                    auto_thread_id,
-                    chat_id,
-                )
-                self._forget_thread(auto_thread_id)
-                self._disable_turn_thread(chat_id, reply_to, metadata)
-                auto_thread_id = None
-                target_chat_id = str(chat_id)
-                self._known_channel_ids.add(target_chat_id)
-                payload.pop("message_reference", None)
-                if reply_to and self._reply_to_mode != "off":
-                    payload["message_reference"] = {"message_id": str(reply_to)}
-                data = await self._multipart_request(
-                    "POST",
-                    f"/channels/{_quote_id(target_chat_id)}/messages",
-                    payload=payload,
-                    files=[("files[0]", path, filename)],
-                )
+            # Two attempts maximum, mirroring text sends: a 404 UNKNOWN_MESSAGE
+            # names the message_reference, so retry once in the SAME container
+            # without it rather than abandoning the thread.
+            reference_rejected = False
+            for attempt in range(2):
+                try:
+                    data = await self._multipart_request(
+                        "POST",
+                        f"/channels/{_quote_id(target_chat_id)}/messages",
+                        payload=payload,
+                        files=[("files[0]", path, filename)],
+                    )
+                    break
+                except Exception as exc:
+                    if (
+                        attempt == 0
+                        and _is_unknown_message_error(exc)
+                        and "message_reference" in payload
+                    ):
+                        logger.info(
+                            "Fluxer message reference %s is unknown; retrying upload in %s without it",
+                            reply_to,
+                            target_chat_id,
+                        )
+                        reference_rejected = True
+                        payload = {
+                            k: v for k, v in payload.items() if k != "message_reference"
+                        }
+                        continue
+                    # Same deleted-thread fallback as text sends: an upload must
+                    # not fail just because the thread this adapter chose was
+                    # removed. The parent channel is the fallback for a prospective
+                    # thread, whose caller-side chat_id IS the thread.
+                    fallback_chat = (
+                        self._thread_parents.get(str(chat_id))
+                        or self._threads_pending.get(str(chat_id))
+                        or str(chat_id)
+                    )
+                    if not (auto_thread_id and _is_missing_channel_error(exc)):
+                        raise
+                    logger.info(
+                        "Fluxer thread %s is gone; uploading to channel %s instead",
+                        auto_thread_id,
+                        fallback_chat,
+                    )
+                    self._forget_thread(auto_thread_id)
+                    self._disable_turn_thread(chat_id, reply_to, metadata)
+                    self._remember_dead_container(auto_thread_id, fallback_chat)
+                    self._remember_dead_container(chat_id, fallback_chat)
+                    auto_thread_id = None
+                    target_chat_id = str(fallback_chat)
+                    self._known_channel_ids.add(target_chat_id)
+                    payload.pop("message_reference", None)
+                    # A reference already proven unknown is not restored: it
+                    # would fail the fallback for the same reason.
+                    if reply_to and self._reply_to_mode != "off" and not reference_rejected:
+                        payload["message_reference"] = {"message_id": str(reply_to)}
+                    try:
+                        data = await self._multipart_request(
+                            "POST",
+                            f"/channels/{_quote_id(target_chat_id)}/messages",
+                            payload=payload,
+                            files=[("files[0]", path, filename)],
+                        )
+                    except Exception as fallback_exc:
+                        if not (
+                            _is_unknown_message_error(fallback_exc)
+                            and "message_reference" in payload
+                        ):
+                            raise
+                        reference_rejected = True
+                        payload = {k: v for k, v in payload.items() if k != "message_reference"}
+                        data = await self._multipart_request(
+                            "POST",
+                            f"/channels/{_quote_id(target_chat_id)}/messages",
+                            payload=payload,
+                            files=[("files[0]", path, filename)],
+                        )
+                    break
             message_id = str(data.get("id")) if data.get("id") else None
             # Edits/deletes must target the thread, not the caller's channel.
             self._remember_message_destination(message_id, target_chat_id)
@@ -3457,12 +4687,21 @@ class FluxerAdapter(BasePlatformAdapter):
         if self._allowed_channel_ids and channel_id not in self._allowed_channel_ids:
             # A thread this adapter created inherits its parent channel's
             # allowlist status, so an allowlisted parent does not silently
-            # exclude the thread the bot just opened underneath it.
+            # exclude the thread the bot just opened underneath it. A thread a
+            # human created inherits nothing: the parent's allowlist entry was
+            # never consent for a conversation the operator did not start. Only a
+            # CONFIRMED bot-owned thread inherits -- an ownership that is unknown
+            # (cold cache, failed lookup) fails closed rather than widening the
+            # allowlist on a parent that was merely recorded alongside it.
             parent_id = self._thread_parents.get(str(channel_id))
+            if self._thread_is_bot_owned(str(channel_id)) is not True:
+                parent_id = None
             if not (parent_id and parent_id in self._allowed_channel_ids):
                 logger.debug("Fluxer ignoring message in a channel outside the allowed set")
                 return False, text
         parent_channel_id = self._thread_parents.get(str(channel_id))
+        if self._thread_is_bot_owned(str(channel_id)) is not True:
+            parent_channel_id = None
         if (
             channel_id in self._free_response_channels
             or channel_id in self._home_channel_ids
@@ -3536,9 +4775,12 @@ class FluxerAdapter(BasePlatformAdapter):
 
     async def _listen_loop(self) -> None:
         assert self._ws is not None
+        ws = self._ws
         reason = "closed"
         try:
-            async for raw in self._ws:
+            async for raw in ws:
+                if self._ws is not ws:
+                    break
                 payload = json.loads(raw) if isinstance(raw, str) else json.loads(raw.decode("utf-8"))
                 await self._handle_gateway_dispatch(payload)
             reason = "websocket closed"
@@ -3549,10 +4791,15 @@ class FluxerAdapter(BasePlatformAdapter):
                 logger.warning("Fluxer listener stopped: %s", exc)
             reason = str(exc)
         finally:
-            if not self._closing:
+            if not self._closing and self._ws is ws:
                 self._last_disconnect_at = datetime.now(tz=timezone.utc)
                 self._mark_disconnected()
                 self._schedule_reconnect(reason)
+            else:
+                # A listener that ends while the adapter is closing is expected, but
+                # one that ends while we believe we are live must not vanish quietly
+                # -- log it so a shutdown-path cancellation cannot hide a deaf gateway.
+                logger.debug("Fluxer listener ended during shutdown")
 
     async def _send_heartbeat(self) -> None:
         if self._ws is None:
@@ -3646,9 +4893,12 @@ class FluxerAdapter(BasePlatformAdapter):
     async def _heartbeat_loop(self, interval_ms: int) -> None:
         interval_s = max(interval_ms, 1000) / 1000
         ack_timeout_s = interval_s * _HEARTBEAT_ACK_TIMEOUT_FACTOR
+        ws = self._ws
         try:
-            while not self._closing and self._ws is not None:
+            while not self._closing and ws is not None and self._ws is ws:
                 await asyncio.sleep(interval_s)
+                if self._closing or self._ws is not ws:
+                    return
                 if (
                     self._awaiting_heartbeat_ack
                     and self._last_heartbeat_sent_at is not None
@@ -3656,7 +4906,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 ):
                     logger.warning("Fluxer heartbeat ACK timed out; closing websocket to trigger reconnect")
                     try:
-                        await self._ws.close()
+                        await ws.close()
                     except Exception:
                         pass
                     return
@@ -3664,7 +4914,15 @@ class FluxerAdapter(BasePlatformAdapter):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("Fluxer heartbeat stopped: %s", exc)
+            # This loop is the only thing that closes a zombie socket. A silent exit
+            # here leaves the adapter believing it is connected with no heartbeat at
+            # all, so it must be visible at warning level and must reconnect.
+            if not self._closing and ws is not None and self._ws is ws:
+                logger.warning(
+                    "Fluxer heartbeat loop stopped (%s); reconnecting", type(exc).__name__
+                )
+                self._mark_disconnected()
+                self._schedule_reconnect("heartbeat loop stopped")
 
     def _interaction_user_id(self, data: Dict[str, Any]) -> str:
         user = data.get("user") or ((data.get("member") or {}).get("user") or {})
@@ -3689,14 +4947,265 @@ class FluxerAdapter(BasePlatformAdapter):
         if interaction_type == 2:
             await self._handle_application_command_interaction(data)
 
+    async def send_clarify(
+        self,
+        chat_id: str,
+        question: str,
+        choices: Optional[list],
+        clarify_id: str,
+        session_key: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Reaction-answerable clarify prompt.
+
+        Choice prompts get one keycap reaction per option (1-4) beside the numbered
+        text; a reaction resolves the clarify through
+        ``tools.clarify_gateway.resolve_gateway_clarify`` exactly like a typed number.
+        Text replies keep working via the gateway intercept. Multi-select and
+        open-ended prompts fall back to the base numbered-text prompt.
+        """
+        chat_id = await self._resolve_thread_container(chat_id, metadata, session_key)
+        if not choices or self._is_multi_select_clarify(clarify_id):
+            return await BasePlatformAdapter.send_clarify(
+                self,
+                chat_id=chat_id,
+                question=question,
+                choices=choices,
+                clarify_id=clarify_id,
+                session_key=session_key,
+                metadata=metadata,
+            )
+        emojis = list(_CLARIFY_REACTION_EMOJIS[: len(choices)])
+        from tools.clarify_gateway import mark_awaiting_text
+
+        mark_awaiting_text(clarify_id)
+        numbered = [
+            f"  {emojis[index] if index < len(emojis) else str(index + 1) + '.'} {choice}"
+            for index, choice in enumerate(choices)
+        ]
+        hint = "React to answer, or reply with the number or your own answer."
+        text = "\n".join([f"❓ {question}", "", *numbered, "", hint])
+        # Register the actions before exposing any reactions. The generic send
+        # auto-affordance otherwise races the clarify registration and can
+        # forward a fast click as an unrelated synthetic message.
+        result = await self.send(
+            chat_id=chat_id, content=text,
+            metadata={**(metadata or {}), "_fluxer_clarify": True},
+        )
+        message_id = str(result.message_id or "") if result.success else ""
+        if not message_id:
+            return result
+        # A reply may land in a thread rather than the caller's channel; the
+        # reactions and the saved card have to name where the message actually
+        # is, or Fluxer reports the thread id back and the answer is rejected as
+        # a channel mismatch.
+        destination = self._destination_for_message(message_id, chat_id)
+        self._register_clarify_card(
+            clarify_id=clarify_id,
+            message_id=message_id,
+            chat_id=str(destination),
+            content=text,
+            emojis=emojis,
+        )
+        for emoji, choice in zip(emojis, choices):
+            self._pending_reaction_actions[f"{message_id}:{_normalize_reaction_emoji(emoji)}"] = {
+                "kind": "clarify",
+                "clarify_id": clarify_id,
+                "session_key": session_key or "",
+                "choice": str(choice),
+                "message_id": message_id,
+                "channel_id": str(destination),
+            }
+        await self._add_optional_reactions(destination, message_id, emojis)
+        return result
+
+    @staticmethod
+    def _is_multi_select_clarify(clarify_id: str) -> bool:
+        try:
+            from tools import clarify_gateway as _cg
+
+            with _cg._lock:
+                return bool(getattr(_cg._entries.get(clarify_id), "multi_select", False))
+        except Exception:
+            return False
+
+    def _register_clarify_card(
+        self,
+        *,
+        clarify_id: str,
+        message_id: str,
+        chat_id: str,
+        content: str,
+        emojis: List[str],
+    ) -> None:
+        self._clarify_message_ids[message_id] = None
+        self._clarify_message_ids.move_to_end(message_id)
+        while len(self._clarify_message_ids) > 1000:
+            self._clarify_message_ids.popitem(last=False)
+        self._pending_clarify_cards[clarify_id] = {
+            "message_id": message_id,
+            "chat_id": chat_id,
+            "content": content,
+            "emojis": list(emojis),
+            "created_at": time.time(),
+        }
+        while len(self._pending_clarify_cards) > 200:
+            expired = next(iter(self._pending_clarify_cards))
+            self._pending_clarify_cards.pop(expired, None)
+            for rid, state in list(self._pending_reaction_actions.items()):
+                if state.get("kind") == "clarify" and state.get("clarify_id") == expired:
+                    self._pending_reaction_actions.pop(rid, None)
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str = "") -> None:
+        """Retire a clarify prompt's reaction affordances and mark it ended.
+
+        Called by the gateway when a clarify ends without a click (timeout, prose
+        cancellation) and by this adapter when a reaction resolves it.
+        """
+        card = self._pending_clarify_cards.pop(clarify_id, None)
+        for rid, state in list(self._pending_reaction_actions.items()):
+            if state.get("kind") == "clarify" and state.get("clarify_id") == clarify_id:
+                self._pending_reaction_actions.pop(rid, None)
+        if not card:
+            return
+        card_chat_id = str(card.get("chat_id") or "")
+        message_id = str(card.get("message_id") or "")
+        if not card_chat_id or not message_id:
+            return
+        async def retire_ui() -> None:
+            if notice:
+                try:
+                    await self.edit_message(
+                        card_chat_id, message_id, f"{card.get('content') or ''}\n\n{notice}")
+                except Exception:
+                    logger.debug("Fluxer clarify card retire edit failed")
+            for emoji in card.get("emojis") or []:
+                try:
+                    await self._request(
+                        "DELETE",
+                        f"/channels/{_quote_id(card_chat_id)}/messages/{_quote_id(message_id)}/reactions/{_quote_id(emoji)}/@me",
+                        warn_on_error=False,
+                    )
+                except Exception:
+                    logger.debug("Fluxer clarify card retire reaction cleanup failed")
+
+        await self._run_optional_ui(retire_ui())
+
+    async def _resolve_clarify_action(self, action: Dict[str, Any], *, user_id: str) -> None:
+        clarify_id = str(action.get("clarify_id") or "")
+        choice = str(action.get("choice") or "")
+        if not clarify_id:
+            return
+        resolved = False
+        try:
+            from tools import clarify_gateway as _cg
+
+            resolved = bool(_cg.resolve_gateway_clarify(clarify_id, choice))
+            logger.info('Fluxer clarify reaction resolved=%s', resolved)
+        except Exception as exc:
+            logger.error('Fluxer clarify reaction resolve failed (%s)', type(exc).__name__)
+        notice = f"✅ answered: {choice}" if resolved else "↩️ this prompt has already ended"
+        await self.retire_clarify_card(clarify_id, notice)
+
+    async def _maybe_forward_reaction_answer(
+        self, data: Dict[str, Any], *, message_id: str, channel_id: str, emoji: str
+    ) -> None:
+        """Forward a keycap reaction on a bot message in a DM as a synthetic user message.
+
+        The gateway resolves reactions only while a matching pending action exists;
+        decision asks that arrive as plain messages (cron/monitor reports) register no
+        action, so their keycap reactions are re-delivered to the agent as an ordinary
+        message the turn can act on.
+        """
+        digit = _REACTION_ANSWER_DIGITS.get(emoji)
+        if not digit:
+            return
+        if data.get("guild_id") or ((data.get("guild") or {}).get("id")):
+            return
+        user = data.get("user") or ((data.get("member") or {}).get("user") or {})
+        user_id = str(data.get("user_id") or user.get("id") or "")
+        if not user_id or user.get("bot") or (self.bot_user_id and user_id == str(self.bot_user_id)):
+            return
+        if not self._interaction_user_allowed(user_id):
+            logger.info('Fluxer reaction answer ignored for unauthorized user')
+            return
+        if not channel_id or channel_id not in self._known_channel_ids:
+            return
+        if message_id in self._clarify_message_ids:
+            return
+        key = f"{channel_id}:{message_id}:{emoji}:{user_id}"
+        now = time.monotonic()
+        last = self._reaction_forwards.get(key)
+        if key in self._reaction_forwards_inflight or (
+            last is not None and now - last < _REACTION_FORWARD_DEDUPE_SECONDS
+        ):
+            return
+        self._reaction_forwards_inflight.add(key)
+        try:
+            # A missing guild_id is not proof of a DM. Fluxer reaction events
+            # may omit guild context in channels/threads too. Read the channel
+            # and fail closed; never inject their text into a private session.
+            channel = await self._request("GET", f"/channels/{_quote_id(channel_id)}")
+            if channel.get("type") not in (1, "1", "dm", "direct", "private") or channel.get("guild_id"):
+                return
+            message = await self._request(
+                "GET", f"/channels/{_quote_id(channel_id)}/messages/{_quote_id(message_id)}"
+            )
+            author = message.get("author") or {}
+            if not self.bot_user_id or str(author.get("id") or "") != str(self.bot_user_id):
+                return
+            excerpt = " ".join(str(_message_content(message) or "").split())[:600]
+            display_name = str(user.get("username") or user.get("global_name") or user_id)
+            synthetic_id = f"reaction-answer-{message_id}-{emoji[0]}-{user_id}-{time.time_ns()}"
+            text = (
+                f"[reaction answer] {display_name} reacted {digit}\u20e3 to a message from me "
+                f"in this chat (message {message_id}). That message said:\n> {excerpt}\n\n"
+                "Treat the reaction as their answer or selection for that prompt."
+            )
+            source = self.build_source(
+                chat_id=channel_id,
+                chat_name=None,
+                chat_type="dm",
+                user_id=user_id,
+                user_name=display_name,
+                guild_id=None,
+                message_id=synthetic_id,
+            )
+            event = MessageEvent(
+                text=text,
+                message_type=MessageType.TEXT,
+                source=source,
+                raw_message={
+                    "synthetic": "reaction_answer",
+                    "message_id": message_id,
+                    "emoji": emoji,
+                    "user_id": user_id,
+                },
+                message_id=synthetic_id,
+                timestamp=datetime.now(tz=timezone.utc),
+            )
+            await self.handle_message(event)
+            logger.info('Fluxer reaction answer forwarded (digit=%s)', digit)
+
+            self._reaction_forwards[key] = time.monotonic()
+            self._reaction_forwards.move_to_end(key)
+            while len(self._reaction_forwards) > 256:
+                self._reaction_forwards.popitem(last=False)
+        except Exception as exc:
+            logger.debug("Fluxer reaction answer failed (%s)", type(exc).__name__)
+        finally:
+            self._reaction_forwards_inflight.discard(key)
+
     async def _handle_reaction_add(self, data: Dict[str, Any]) -> None:
         message_id = str(data.get("message_id") or ((data.get("message") or {}).get("id")) or "")
         channel_id = str(data.get("channel_id") or ((data.get("channel") or {}).get("id")) or "")
         emoji = _reaction_emoji_from_event(data)
-        if not message_id or not emoji:
+        if not message_id or not channel_id or not emoji:
             return
         action = self._pending_reaction_actions.get(f"{message_id}:{emoji}")
         if not action:
+            await self._maybe_forward_reaction_answer(
+                data, message_id=message_id, channel_id=channel_id, emoji=emoji)
             return
         user = data.get("user") or ((data.get("member") or {}).get("user") or {})
         user_id = str(data.get("user_id") or user.get("id") or "")
@@ -3713,6 +5222,8 @@ class FluxerAdapter(BasePlatformAdapter):
             await self._resolve_exec_approval_action(action, user_id=user_id)
         elif action.get("kind") == "slash_confirm":
             await self._resolve_slash_confirm_action(action, user_id=user_id)
+        elif action.get("kind") == "clarify":
+            await self._resolve_clarify_action(action, user_id=user_id)
 
     async def _handle_component_interaction(self, data: Dict[str, Any]) -> None:
         interaction_data = data.get("data") or {}
@@ -3765,9 +5276,13 @@ class FluxerAdapter(BasePlatformAdapter):
         resolved_content = f"{pending.get('content') or 'Command approval required'}\n\nResolved: {label} by <@{user_id}>."
         try:
             if interaction:
-                await self._respond_to_interaction(interaction, content=resolved_content, components=[])
+                await self._run_optional_ui(
+                    self._respond_to_interaction(interaction, content=resolved_content, components=[])
+                )
             else:
-                await self.edit_message(str(pending.get("channel_id") or action.get("channel_id") or ""), message_id, resolved_content)
+                await self._run_optional_ui(
+                    self.edit_message(str(pending.get("channel_id") or action.get("channel_id") or ""), message_id, resolved_content)
+                )
         except Exception as exc:
             logger.debug("Fluxer approval resolution response failed: %s", exc)
 
@@ -3788,9 +5303,13 @@ class FluxerAdapter(BasePlatformAdapter):
         try:
             content = f"Slash confirmation: {choice} by <@{user_id}>."
             if interaction:
-                await self._respond_to_interaction(interaction, content=content, components=[])
+                await self._run_optional_ui(
+                    self._respond_to_interaction(interaction, content=content, components=[])
+                )
             elif message_id:
-                await self.edit_message(str(action.get("channel_id") or ""), message_id, content)
+                await self._run_optional_ui(
+                    self.edit_message(str(action.get("channel_id") or ""), message_id, content)
+                )
         except Exception:
             pass
 
@@ -3824,13 +5343,35 @@ class FluxerAdapter(BasePlatformAdapter):
         channel_id = str(data.get("channel_id") or channel.get("id") or "")
         if not channel_id:
             return
+        # The native path is routed through the SAME contract as a text message, so
+        # a native command cannot key a different container than the message path
+        # (Fluxer registers no native application commands on this deployment, so
+        # the path is cold -- but a second, divergent routing contract would grow
+        # here otherwise).
+        interaction_chat_type = _chat_type(data.get("channel_type") or channel.get("type"))
+        if not (data.get("channel_type") or channel.get("type")):
+            known_kind = self._classify_untyped_event(channel_id)
+            if known_kind is None:
+                known_kind = await self._resolve_channel_kind(channel_id)
+            if known_kind:
+                interaction_chat_type = known_kind
+        # A native command is a command: it addresses the turn already running in
+        # this chat, so it keeps the channel's session. Presenting the resolved text
+        # to the resolver lets the SAME command rule that guards the text path apply
+        # here, instead of a second rule that would drift from it.
+        source_chat_id, source_chat_type, parent_chat_id, pending_parent = await self._resolve_thread_source(
+            {**data, "content": text, "id": ""}, channel_id, interaction_chat_type
+        )
+        if pending_parent:
+            self._threads_pending[source_chat_id] = pending_parent
         source = self.build_source(
-            chat_id=channel_id,
+            chat_id=source_chat_id,
             chat_name=channel.get("name"),
-            chat_type=_chat_type(channel.get("type")),
+            chat_type=source_chat_type,
             user_id=user_id or None,
             user_name=_author_name(user),
             guild_id=data.get("guild_id"),
+            parent_chat_id=parent_chat_id,
             message_id=str(data.get("id") or "") or None,
         )
         try:
@@ -3876,6 +5417,22 @@ class FluxerAdapter(BasePlatformAdapter):
         except Exception:
             logger.exception("Fluxer voice-state update handler failed")
 
+    async def _handle_guild_voice_states(self, data: Dict[str, Any]) -> None:
+        """Replay the guild's initial voice states to the voice-state handler.
+
+        Fluxer includes current voice states in GUILD_CREATE on a fresh
+        session. Forwarding them lets the auto-join supervisor act on a target
+        user who is already in an allowed channel (a join missed while the
+        supervisor was down or restarting) instead of waiting for the next
+        live VOICE_STATE_UPDATE.
+        """
+        states = data.get("voice_states")
+        if not isinstance(states, list) or self._voice_state_update_handler is None:
+            return
+        for state in states:
+            if isinstance(state, dict):
+                await self._handle_voice_state_update(state)
+
     async def _handle_voice_server_update(self, data: Dict[str, Any]) -> None:
         """Capture Fluxer LiveKit server metadata without retaining the token."""
         guild_id = data.get("guild_id")
@@ -3889,9 +5446,10 @@ class FluxerAdapter(BasePlatformAdapter):
         safe_update = _sanitize_voice_server_update(data, matched_pending_join=matched)
         self._last_voice_server_update = safe_update
         logger.info(
-            "Fluxer voice server update captured endpoint=%s has_token=%s matched_pending_join=%s channel=%s guild=%s connection=%s",
+            "Fluxer voice server update captured endpoint=%s has_token=%s has_e2ee_key=%s matched_pending_join=%s channel=%s guild=%s connection=%s",
             safe_url_for_log(str(safe_update.get("endpoint") or "")),
             safe_update.get("has_token"),
+            safe_update.get("has_e2ee_key"),
             matched,
             safe_update.get("channel_id") or "<none>",
             safe_update.get("guild_id") or "<dm>",
@@ -3965,6 +5523,9 @@ class FluxerAdapter(BasePlatformAdapter):
         if event_name == "VOICE_STATE_UPDATE":
             await self._handle_voice_state_update(data)
             return
+        if event_name == "GUILD_CREATE":
+            await self._handle_guild_voice_states(data)
+            return
         if event_name in {"MESSAGE_REACTION_ADD", "REACTION_ADD", "MESSAGE_REACTION_CREATE"}:
             await self._handle_reaction_add(data)
             return
@@ -4022,6 +5583,9 @@ class FluxerAdapter(BasePlatformAdapter):
                 self._pending_reaction_actions.pop(rid, None)
                 if slash_cancel_action is None and state.get("kind") == "slash_confirm":
                     slash_cancel_action = state
+        for clarify_key, card in list(self._pending_clarify_cards.items()):
+            if card.get("message_id") == message_id:
+                self._pending_clarify_cards.pop(clarify_key, None)
         if slash_cancel_action:
             try:
                 from tools.slash_confirm import resolve
@@ -4074,6 +5638,26 @@ class FluxerAdapter(BasePlatformAdapter):
         self._known_channel_ids.add(channel_id)
         reply_to_message_id, reply_to_text = await self._resolve_reply_context(data, channel_id)
         chat_type = _chat_type(data.get("channel_type") or (data.get("channel") or {}).get("type"))
+        # Fluxer's own MESSAGE_CREATE carries no ``channel_type`` and no nested
+        # channel object -- only ``channel_id`` -- so a raw event classified itself
+        # as a plain channel even when it arrived inside a thread. That keyed an
+        # in-thread follow-up to a different session than the turn that opened the
+        # thread, which is the split this routing contract exists to remove. The
+        # kind is settled from what the adapter already knows, then from one API
+        # read; a lookup that fails leaves the event exactly as it arrived.
+        untyped = not (data.get("channel_type") or (data.get("channel") or {}).get("type"))
+        if untyped:
+            known_kind = self._classify_untyped_event(channel_id)
+            if known_kind is None:
+                known_kind = await self._resolve_channel_kind(channel_id)
+            if known_kind:
+                chat_type = known_kind
+        # A follow-up in a thread the bot opened has to be admitted by the same rules
+        # as the channel it hangs under, so the parent/owner are resolved BEFORE the
+        # admission gate rather than after it. A cold process has neither in memory;
+        # one lookup restores both, and it is cached for the rest of the process.
+        if chat_type == "thread" and self._thread_parents.get(str(channel_id)) is None:
+            await self._resolve_thread_info(channel_id, expect_thread=True)
         should_process, text = self._should_process_message(
             channel_id=channel_id,
             chat_type=chat_type,
@@ -4083,6 +5667,15 @@ class FluxerAdapter(BasePlatformAdapter):
         )
         if not should_process:
             return
+        # One resolver decides the session container for this message: an in-thread
+        # follow-up is keyed on the thread, a channel message that will open a thread
+        # is keyed on the anchor that names it. Registered only now that the message
+        # is admitted, so a rejected message never leaves a pending thread behind.
+        source_chat_id, source_chat_type, parent_chat_id, pending_parent = await self._resolve_thread_source(
+            {**data, "content": text}, channel_id, chat_type
+        )
+        if pending_parent:
+            self._threads_pending[source_chat_id] = pending_parent
         if msg_id:
             self._last_inbound_by_chat[channel_id] = msg_id
             self._last_inbound_by_chat.move_to_end(channel_id)
@@ -4100,22 +5693,14 @@ class FluxerAdapter(BasePlatformAdapter):
                 self._inbound_text_by_message.popitem(last=False)
             while len(self._inbound_author_by_message) > self._inbound_text_by_message_max:
                 self._inbound_author_by_message.popitem(last=False)
-        # One session per mention: open the turn's thread now, before the
-        # gateway resolves the session, and dispatch on the thread's id. A
-        # failed creation falls through to the shared channel session, where
-        # the send-time auto-thread path still applies.
-        ingest_thread_id: Optional[str] = None
-        if self._thread_sessions and msg_id and chat_type not in ("dm", "thread"):
-            ingest_thread_id = await self._start_thread_session_from_message(
-                channel_id, msg_id, text, author_id or None
-            )
         source = self.build_source(
-            chat_id=ingest_thread_id or channel_id,
+            chat_id=source_chat_id,
             chat_name=(data.get("channel") or {}).get("name"),
-            chat_type="thread" if ingest_thread_id else chat_type,
+            chat_type=source_chat_type,
             user_id=author_id or None,
             user_name=_author_name(author),
             guild_id=data.get("guild_id"),
+            parent_chat_id=parent_chat_id,
             message_id=msg_id or None,
         )
 
@@ -4268,12 +5853,20 @@ def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> dict | None:
         "native_command_guilds": "FLUXER_NATIVE_COMMAND_GUILDS",
     }
     for key, env_name in scalar_env.items():
-        # Dict-shaped values (e.g. home_channel: {chat_id, name, platform}) must never be
-        # stringified into FLUXER_* env vars: the env seed below reads them back verbatim,
-        # turning the home chat_id into str(dict) (#home-channel dict poisoning).
-        value = cfg.get(key)
-        if not scoped_load and key in cfg and isinstance(value, (str, int, float, bool)):
-            _set_env_default(env_name, value)
+        if not scoped_load and key in cfg:
+            value = cfg.get(key)
+            if key == "home_channel" and isinstance(value, dict):
+                # Hermes' canonical home channel is structured. Only its chat
+                # ID belongs in the environment seed used by standalone sends.
+                channel_id = value.get("chat_id")
+                if not isinstance(channel_id, (str, int)) or isinstance(channel_id, bool):
+                    continue
+                _set_env_default(env_name, channel_id)
+                name = value.get("name")
+                if isinstance(name, str):
+                    _set_env_default("FLUXER_HOME_CHANNEL_NAME", name)
+            else:
+                _set_env_default(env_name, value)
 
     voice_raw = cfg.get("voice")
     voice: dict = voice_raw if isinstance(voice_raw, dict) else {}
@@ -4289,6 +5882,10 @@ def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> dict | None:
         "stt_model": "FLUXER_VOICE_STT_MODEL",
         "elevenlabs_language_code": "FLUXER_VOICE_ELEVENLABS_LANGUAGE_CODE",
         "tts_voice": "FLUXER_VOICE_TTS_VOICE",
+        "kokoro_url": "FLUXER_VOICE_KOKORO_URL",
+        "kokoro_voice": "FLUXER_VOICE_KOKORO_VOICE",
+        "kokoro_model": "FLUXER_VOICE_KOKORO_MODEL",
+        "kokoro_api_key": "FLUXER_VOICE_KOKORO_API_KEY",
         "context_file": "FLUXER_VOICE_CONTEXT_FILE",
         "session_db": "FLUXER_VOICE_SESSION_DB",
         "turn_log_jsonl": "FLUXER_VOICE_TURN_LOG_JSONL",
@@ -4595,3 +6192,14 @@ def register(ctx) -> None:
             "and voice/video. Prefer normal Markdown for structured replies."
         ),
     )
+    try:
+        # Package import in the gateway (hermes_plugins.fluxer_platform.adapter);
+        # top-level when the tests import adapter.py directly.
+        try:
+            from . import agent_tools  # noqa: PLC0415
+        except ImportError:  # pragma: no cover - flat-import test env
+            import agent_tools  # noqa: PLC0415
+        count = agent_tools.register(ctx)
+        logger.info("Fluxer agent tools registered: %s (toolset=fluxer)", count)
+    except Exception as exc:
+        logger.warning("Fluxer agent tools not registered (%s)", type(exc).__name__)

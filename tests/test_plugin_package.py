@@ -685,7 +685,7 @@ def test_fluxer_adapter_advertises_markdown_code_blocks():
 def test_voice_env_surface_is_declared_and_documented():
     code_text = "\n".join(
         (ROOT / path).read_text(encoding="utf-8")
-        for path in ("adapter.py", "scripts/fluxer_voice_auto_join.py", "scripts/fluxer_stt_voice_loop.py")
+        for path in ("adapter.py", "kokoro_tts.py", "scripts/fluxer_voice_auto_join.py", "scripts/fluxer_stt_voice_loop.py")
     )
     used = set(__import__("re").findall(r"FLUXER_VOICE_[A-Z0-9_]+", code_text))
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text())
@@ -1534,10 +1534,21 @@ async def test_reconnect_restarts_voice_supervisor(monkeypatch):
     adapter = fluxer_adapter.FluxerAdapter(PlatformConfig(enabled=True, extra={"bot_token": "app.secret"}))
     adapter._voice_supervisor = FakeSupervisor()  # type: ignore[assignment]
     monkeypatch.setattr(fluxer_adapter.asyncio, "sleep", AsyncMock(return_value=None))
-    adapter._connect_gateway_once = AsyncMock(return_value=None)
+
+    async def connect_with_live_listener():
+        # A real connect leaves a running listener behind; a reconnect attempt that
+        # does not is a failed attempt and must not reach voice-supervisor restart.
+        async def live_listener():
+            await asyncio.sleep(3600)
+
+        adapter._listener_task = asyncio.get_running_loop().create_task(live_listener())
+
+    adapter._connect_gateway_once = connect_with_live_listener
     adapter._mark_connected = lambda: starts.append("mark_connected")
 
     await adapter._reconnect_loop("test")
+    if adapter._listener_task is not None:
+        adapter._listener_task.cancel()
 
     assert starts == ["mark_connected", "start"]
 
@@ -2315,6 +2326,7 @@ async def test_voice_server_update_bridge_handler_receives_raw_token_safely(monk
                 "connection_id": "conn-1",
                 "endpoint": "wss://voice.example.test",
                 "token": "livekit-secret-token",
+                "e2ee_key": "e2ee-super-secret-key",
             },
         }
     )
@@ -2322,17 +2334,72 @@ async def test_voice_server_update_bridge_handler_receives_raw_token_safely(monk
     assert len(received) == 1
     raw, safe = received[0]
     assert raw["token"] == "livekit-secret-token"
+    assert raw["e2ee_key"] == "e2ee-super-secret-key"
     assert safe == {
         "guild_id": "guild-1",
         "channel_id": "voice-1",
         "connection_id": "conn-1",
         "endpoint": "wss://voice.example.test",
         "has_token": True,
+        "has_e2ee_key": True,
         "matched_pending_join": True,
     }
     assert adapter._last_voice_server_update == safe
     assert adapter._last_voice_server_update is not None
     assert "token" not in adapter._last_voice_server_update
+    assert "e2ee_key" not in adapter._last_voice_server_update
+
+
+@pytest.mark.asyncio
+async def test_guild_create_replays_voice_states_to_voice_handler(monkeypatch):
+    monkeypatch.delenv("FLUXER_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("FLUXER_ALLOWED_USERS", raising=False)
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret", "allow_all_users": True})
+    )
+    received = []
+    adapter.set_voice_state_update_handler(lambda data: received.append(data))
+
+    await adapter._handle_gateway_dispatch(
+        {
+            "op": 0,
+            "t": "GUILD_CREATE",
+            "d": {
+                "id": "guild-1",
+                "voice_states": [
+                    {
+                        "guild_id": "guild-1",
+                        "channel_id": "voice-1",
+                        "member": {"user": {"id": "user-1"}},
+                    },
+                    "not-a-state",
+                    {
+                        "guild_id": "guild-1",
+                        "channel_id": None,
+                        "member": {"user": {"id": "user-2"}},
+                    },
+                ],
+            },
+        }
+    )
+
+    assert [entry.get("channel_id") for entry in received] == ["voice-1", None]
+    assert [entry["member"]["user"]["id"] for entry in received] == ["user-1", "user-2"]
+
+
+@pytest.mark.asyncio
+async def test_guild_create_without_voice_handler_is_safe():
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret", "allow_all_users": True})
+    )
+
+    await adapter._handle_gateway_dispatch(
+        {
+            "op": 0,
+            "t": "GUILD_CREATE",
+            "d": {"id": "guild-1", "voice_states": [{"guild_id": "guild-1", "channel_id": "voice-1"}]},
+        }
+    )
 
 
 @pytest.mark.asyncio
@@ -3059,6 +3126,285 @@ async def test_a_non_missing_failure_is_not_redirected_to_the_channel(monkeypatc
     assert adapter._threads_by_anchor[("chan-1", "user-msg-1")] == "thread-1"
 
 
+UNKNOWN_MESSAGE_BODY = '{"code":"UNKNOWN_MESSAGE","message":"Unknown Message"}'
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_reference_retries_in_the_same_thread_without_it(monkeypatch):
+    """A cross-container message_reference must not cost the thread delivery.
+
+    Fluxer answers a reference it cannot resolve with 404 UNKNOWN_MESSAGE. An
+    in-thread reply references an inbound message that lives in the parent
+    channel, so this is the ordinary shape of that failure: the thread is alive
+    and the reply must land in it, unlinked, instead of being dropped or pushed
+    out to the parent channel.
+    """
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            {"id": "reply-1"},
+        ]
+    )
+
+    result = await adapter.send(
+        "chan-1", "the reply", reply_to="stale-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is True
+    assert result.message_id == "reply-1"
+    calls = adapter._request.await_args_list
+    assert [c.args for c in calls] == [
+        ("POST", "/channels/thread-7/messages"),
+        ("POST", "/channels/thread-7/messages"),
+    ]
+    assert calls[0].kwargs["json"]["message_reference"] == {"message_id": "stale-msg"}
+    assert "message_reference" not in calls[1].kwargs["json"]
+    # The thread stays the destination, so later edits/typing do not escape it.
+    assert adapter._destination_for_message("reply-1", "chan-1") == "thread-7"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_reference_in_the_channel_retries_in_that_channel(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            {"id": "reply-1"},
+        ]
+    )
+
+    result = await adapter.send("chan-1", "the reply", reply_to="stale-msg")
+
+    assert result.success is True
+    calls = adapter._request.await_args_list
+    assert [c.args for c in calls] == [
+        ("POST", "/channels/chan-1/messages"),
+        ("POST", "/channels/chan-1/messages"),
+    ]
+    assert calls[0].kwargs["json"]["message_reference"] == {"message_id": "stale-msg"}
+    assert "message_reference" not in calls[1].kwargs["json"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_reference_retry_is_bounded(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+        ]
+    )
+
+    result = await adapter.send(
+        "chan-1", "the reply", reply_to="stale-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    # Exactly one retry, then the failure surfaces. No loop, no parent-channel post.
+    assert result.success is False
+    assert result.retryable is True
+    assert [c.args for c in adapter._request.await_args_list] == [
+        ("POST", "/channels/thread-7/messages"),
+        ("POST", "/channels/thread-7/messages"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unknown_reference_in_first_split_chunk_is_removed_from_later_chunks(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter(reply_to_mode="all")
+    adapter._verify_delivery = AsyncMock(return_value=None)
+    state = {"calls": 0}
+
+    async def _request(_method, _path, **_kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise _RestStatusError(404, UNKNOWN_MESSAGE_BODY)
+        return {"id": f"chunk-{state['calls']}"}
+
+    adapter._request = AsyncMock(side_effect=_request)
+
+    result = await adapter.send(
+        "chan-1", "line\n" * 2000, reply_to="stale-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is True
+    calls = adapter._request.await_args_list
+    posts = [call for call in calls if call.args == ("POST", "/channels/thread-7/messages")]
+    assert len(posts) > 3
+    assert posts[0].kwargs["json"]["message_reference"] == {"message_id": "stale-msg"}
+    assert all("message_reference" not in post.kwargs["json"] for post in posts[1:])
+
+
+@pytest.mark.asyncio
+async def test_a_network_failure_after_an_unknown_reference_is_not_retried(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            RuntimeError("connection reset"),
+        ]
+    )
+
+    result = await adapter.send(
+        "chan-1", "the reply", reply_to="stale-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is False
+    assert len(adapter._request.await_args_list) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_unknown_message_after_the_reference_is_dropped_is_a_dead_thread(monkeypatch):
+    """Once the reference is gone, a remaining 404 cannot be about the reference.
+
+    The retried body carries no ``message_reference``, so a second 404 means the
+    delivery container itself is gone and the deleted-thread fallback must rescue
+    the send -- without reattaching the reference it just proved bad.
+    """
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+
+    async def _target(_chat_id, _reply_to, _metadata):
+        return "thread-1", {"message_reference": {"message_id": "stale-msg"}}, "thread-1"
+
+    monkeypatch.setattr(adapter, "_resolve_outbound_target", _target)
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            {"id": "fallback-1"},
+        ]
+    )
+
+    result = await adapter.send("chan-1", "the reply", reply_to="stale-msg")
+
+    assert result.success is True
+    assert result.message_id == "fallback-1"
+    calls = adapter._request.await_args_list
+    assert [c.args[1] for c in calls] == [
+        "/channels/thread-1/messages",
+        "/channels/thread-1/messages",
+        "/channels/chan-1/messages",
+    ]
+    # A reference the server already rejected is never restored on fallback.
+    assert "message_reference" not in calls[2].kwargs["json"]
+
+
+@pytest.mark.asyncio
+async def test_a_genuine_unknown_channel_still_falls_back_to_the_parent(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter(thread_reply_channels=["chan-1"])
+    adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
+    adapter._request = AsyncMock(
+        side_effect=[
+            {"id": "thread-1"},
+            _RestStatusError(404, '{"code":"UNKNOWN_CHANNEL"}'),
+            {"id": "fallback-1"},
+        ]
+    )
+
+    result = await adapter.send("chan-1", "the reply", reply_to="user-msg-1")
+
+    assert result.success is True
+    calls = adapter._request.await_args_list
+    assert calls[2].args == ("POST", "/channels/chan-1/messages")
+    assert calls[2].kwargs["json"]["message_reference"] == {"message_id": "user-msg-1"}
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_reference_is_not_restored_when_the_thread_is_also_gone(monkeypatch):
+    """A reference already proven unknown must not be reattached on fallback.
+
+    ``send`` can receive a thread destination and a reference together (an
+    explicit thread id with a reply reference). If the thread turns out to be
+    gone after the reference was rejected, restoring the reference would fail the
+    parent-channel delivery for exactly the same reason.
+    """
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+
+    async def _target(_chat_id, _reply_to, _metadata):
+        return "thread-1", {"message_reference": {"message_id": "stale-msg"}}, "thread-1"
+
+    monkeypatch.setattr(adapter, "_resolve_outbound_target", _target)
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            _RestStatusError(404, '{"code":"UNKNOWN_CHANNEL"}'),
+            {"id": "fallback-1"},
+        ]
+    )
+
+    result = await adapter.send("chan-1", "the reply", reply_to="stale-msg")
+
+    assert result.success is True
+    calls = adapter._request.await_args_list
+    assert calls[1].args == ("POST", "/channels/thread-1/messages")
+    assert "message_reference" not in calls[1].kwargs["json"]
+    assert calls[2].args == ("POST", "/channels/chan-1/messages")
+    assert "message_reference" not in calls[2].kwargs["json"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_reference_during_an_upload_retries_in_the_same_thread(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    document = tmp_path / "report.pdf"
+    document.write_bytes(b"%PDF-1.4")
+    adapter = _send_adapter()
+    adapter._multipart_request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            {"id": "file-1"},
+        ]
+    )
+
+    result = await adapter._send_file_message(
+        "chan-1", str(document), reply_to="stale-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is True
+    uploads = adapter._multipart_request.await_args_list
+    assert uploads[0].args[1] == "/channels/thread-7/messages"
+    assert uploads[0].kwargs["payload"]["message_reference"] == {"message_id": "stale-msg"}
+    assert uploads[1].args[1] == "/channels/thread-7/messages"
+    assert "message_reference" not in uploads[1].kwargs["payload"]
+    assert result.message_id == "file-1"
+
+
+@pytest.mark.asyncio
+async def test_upload_unknown_reference_on_parent_fallback_retries_without_it(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    document = tmp_path / "report.pdf"
+    document.write_bytes(b"%PDF-1.4")
+    adapter = _send_adapter(thread_reply_channels=["chan-1"])
+    adapter._last_inbound_by_chat["chan-1"] = "user-msg-1"
+    adapter._request = AsyncMock(return_value={"id": "thread-1"})
+    adapter._multipart_request = AsyncMock(
+        side_effect=[
+            _RestStatusError(404),
+            _RestStatusError(404, UNKNOWN_MESSAGE_BODY),
+            {"id": "file-1"},
+        ]
+    )
+
+    result = await adapter._send_file_message("chan-1", str(document), reply_to="user-msg-1")
+
+    assert result.success is True
+    calls = adapter._multipart_request.await_args_list
+    assert [call.args[1] for call in calls] == [
+        "/channels/thread-1/messages",
+        "/channels/chan-1/messages",
+        "/channels/chan-1/messages",
+    ]
+    assert calls[1].kwargs["payload"]["message_reference"] == {"message_id": "user-msg-1"}
+    assert "message_reference" not in calls[2].kwargs["payload"]
+
+
 @pytest.mark.asyncio
 async def test_a_deleted_thread_during_an_upload_falls_back_to_the_channel(monkeypatch, tmp_path):
     monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
@@ -3166,6 +3512,11 @@ def test_thread_inherits_the_parent_channel_allowlist(monkeypatch):
     monkeypatch.delenv("FLUXER_STRICT_MENTION", raising=False)
     adapter = _send_adapter(allowed_channels=["chan-1"], require_mention=True)
     adapter._thread_parents["thread-7"] = "chan-1"
+    # Production only ever records a parent alongside a CONFIRMED bot ownership
+    # (``_remember_thread_id`` pairs the two; ``_resolve_thread_info`` records the
+    # parent only when the owner is the bot). The gate fails closed on an unknown
+    # owner, so the fixture has to record what the create path records.
+    adapter._remember_thread_owner("thread-7", True)
     adapter._mentioned_threads["thread-7"] = None
 
     allowed, _ = adapter._should_process_message(
@@ -3198,6 +3549,9 @@ def test_thread_inherits_free_response_from_its_parent(monkeypatch):
     monkeypatch.delenv("FLUXER_STRICT_MENTION", raising=False)
     adapter = _send_adapter(free_response_channels=["chan-1"], require_mention=True)
     adapter._thread_parents["thread-7"] = "chan-1"
+    # Paired with the parent exactly as the create path pairs them: an unknown
+    # owner inherits nothing, so the fixture records the bot ownership too.
+    adapter._remember_thread_owner("thread-7", True)
 
     allowed, _ = adapter._should_process_message(
         channel_id="thread-7",
@@ -3305,6 +3659,7 @@ def test_identify_payload_includes_online_presence_by_default():
 
     assert payload["op"] == 2
     assert payload["d"]["presence"] == {"status": "online", "afk": False}
+    assert payload["d"]["properties"]["e2ee_capable"] is True
 
 
 def test_identify_payload_respects_custom_presence():
@@ -3372,3 +3727,351 @@ def test_presence_settings_default_to_online(monkeypatch):
 
     assert adapter._presence_status == "online"
     assert adapter._presence_afk is False
+
+
+def test_reaction_answer_constants_normalize_keycaps():
+    assert fluxer_adapter._REACTION_ANSWER_DIGITS == {
+        "1\u20e3": "1",
+        "2\u20e3": "2",
+        "3\u20e3": "3",
+        "4\u20e3": "4",
+    }
+    assert len(fluxer_adapter._CLARIFY_REACTION_EMOJIS) == 4
+    for emoji, digit in zip(fluxer_adapter._CLARIFY_REACTION_EMOJIS, "1234"):
+        assert fluxer_adapter._normalize_reaction_emoji(emoji) == digit + "\u20e3"
+    assert (
+        fluxer_adapter._normalize_reaction_emoji("2\ufe0f\u20e3")
+        in fluxer_adapter._REACTION_ANSWER_DIGITS
+    )
+
+
+def test_keycap_emojis_in_text_matches_both_encodings():
+    assert fluxer_adapter._keycap_emojis_in_text(
+        "\u2192 1\ufe0f\u20e3 re-run \u00b7 2\ufe0f\u20e3 skip"
+    ) == ["1\ufe0f\u20e3", "2\ufe0f\u20e3"]
+    assert fluxer_adapter._keycap_emojis_in_text("2\u20e3 then 1\u20e3") == [
+        "1\ufe0f\u20e3",
+        "2\ufe0f\u20e3",
+    ]
+    assert fluxer_adapter._keycap_emojis_in_text("1\ufe0f\u20e3 and 1\ufe0f\u20e3") == [
+        "1\ufe0f\u20e3"
+    ]
+    assert fluxer_adapter._keycap_emojis_in_text("no options here") == []
+    assert fluxer_adapter._keycap_emojis_in_text(None) == []
+
+
+@pytest.mark.asyncio
+async def test_send_attaches_keycap_reactions_for_option_asks(monkeypatch):
+    monkeypatch.delenv("FLUXER_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("FLUXER_ALLOWED_USERS", raising=False)
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "bot_token": "app.secret",
+                "allow_all_users": True,
+                "delivery_verification": False,
+            },
+        )
+    )
+    adapter._request = AsyncMock(side_effect=[{"id": "msg-ask"}, {}, {}])
+
+    result = await adapter.send(
+        "chan-1", "Backup report \u2192 1\ufe0f\u20e3 re-run \u00b7 2\ufe0f\u20e3 skip"
+    )
+
+    assert result.success is True
+    calls = [(call.args[0], call.args[1]) for call in adapter._request.await_args_list]
+    assert calls == [
+        ("POST", "/channels/chan-1/messages"),
+        ("PUT", "/channels/chan-1/messages/msg-ask/reactions/1%EF%B8%8F%E2%83%A3/@me"),
+        ("PUT", "/channels/chan-1/messages/msg-ask/reactions/2%EF%B8%8F%E2%83%A3/@me"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_send_survives_keycap_reaction_failures(monkeypatch):
+    monkeypatch.delenv("FLUXER_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("FLUXER_ALLOWED_USERS", raising=False)
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "bot_token": "app.secret",
+                "allow_all_users": True,
+                "delivery_verification": False,
+            },
+        )
+    )
+    adapter._request = AsyncMock(
+        side_effect=[{"id": "msg-ask"}, RuntimeError("boom"), RuntimeError("boom")]
+    )
+
+    result = await adapter.send("chan-1", "\u2192 1\ufe0f\u20e3 do it")
+
+    assert result.success is True
+
+
+@pytest.mark.asyncio
+async def test_send_clarify_registers_keycap_reactions(monkeypatch):
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret"})
+    )
+    sent = {}
+
+    async def fake_send(chat_id, content, reply_to=None, metadata=None):
+        sent["chat_id"] = chat_id
+        sent["content"] = content
+        return fluxer_adapter.SendResult(success=True, message_id="m-1")
+
+    reacted = []
+
+    async def fake_add_reaction(chat_id, message_id, emoji):
+        reacted.append((chat_id, message_id, emoji))
+
+    monkeypatch.setattr(adapter, "send", fake_send)
+    monkeypatch.setattr(adapter, "_add_reaction", fake_add_reaction)
+
+    class NullContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    awaiting = []
+    stub = type(sys)("tools.clarify_gateway")
+    stub.mark_awaiting_text = awaiting.append
+    stub._entries = {}
+    stub._lock = NullContext()
+    tools_pkg = type(sys)("tools")
+    tools_pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.clarify_gateway", stub)
+
+    result = await adapter.send_clarify(
+        chat_id="chan-1",
+        question="Which way?",
+        choices=["dig", "you take it"],
+        clarify_id="c-1",
+        session_key="sess-1",
+        metadata=None,
+    )
+
+    assert result.success is True
+    assert result.message_id == "m-1"
+    assert "❓ Which way?" in sent["content"]
+    assert "dig" in sent["content"] and "you take it" in sent["content"]
+    assert awaiting == ["c-1"]
+    actions = adapter._pending_reaction_actions
+    assert set(actions) == {"m-1:1\u20e3", "m-1:2\u20e3"}
+    assert actions["m-1:1\u20e3"]["kind"] == "clarify"
+    assert actions["m-1:1\u20e3"]["choice"] == "dig"
+    assert actions["m-1:2\u20e3"]["choice"] == "you take it"
+    assert actions["m-1:1\u20e3"]["session_key"] == "sess-1"
+    assert len([r for r in reacted if r[0] == "chan-1"]) == 2
+    assert adapter._pending_clarify_cards["c-1"]["message_id"] == "m-1"
+
+
+@pytest.mark.asyncio
+async def test_retire_clarify_card_cleans_reactions(monkeypatch):
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret"})
+    )
+    adapter._pending_clarify_cards["c-1"] = {
+        "message_id": "m-1",
+        "chat_id": "chan-1",
+        "content": "❓ q",
+        "emojis": ["1\u20e3", "2\u20e3"],
+        "created_at": 0.0,
+    }
+    adapter._pending_reaction_actions["m-1:1\u20e3"] = {"kind": "clarify", "clarify_id": "c-1"}
+    adapter._pending_reaction_actions["m-9:1\u20e3"] = {"kind": "clarify", "clarify_id": "other"}
+
+    edits = []
+    requests = []
+
+    async def fake_edit(chat_id, message_id, content, **kwargs):
+        edits.append((chat_id, message_id, content))
+        return fluxer_adapter.SendResult(success=True, message_id=message_id)
+
+    async def fake_request(method, path, **kwargs):
+        requests.append((method, path))
+        return {}
+
+    monkeypatch.setattr(adapter, "edit_message", fake_edit)
+    monkeypatch.setattr(adapter, "_request", fake_request)
+
+    await adapter.retire_clarify_card("c-1", "⌛ no response")
+
+    assert "c-1" not in adapter._pending_clarify_cards
+    assert "m-1:1\u20e3" not in adapter._pending_reaction_actions
+    assert "m-9:1\u20e3" in adapter._pending_reaction_actions
+    assert edits and edits[0][0] == "chan-1" and edits[0][1] == "m-1"
+    assert "no response" in edits[0][2]
+    assert len(requests) == 2 and all(method == "DELETE" for method, _ in requests)
+
+
+@pytest.mark.asyncio
+async def test_keycap_reaction_on_bot_dm_message_is_forwarded(monkeypatch):
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret"})
+    )
+    adapter.bot_user_id = "bot-1"
+    adapter._allow_all_users = False
+    adapter._allowed_user_ids = {"u-1"}
+    adapter._known_channel_ids.add("dm-1")
+
+    fetches = []
+
+    async def fake_request(method, path, **kwargs):
+        fetches.append((method, path))
+        if path == "/channels/dm-1":
+            return {"id": "dm-1", "type": 1}
+        return {"author": {"id": "bot-1", "bot": True}, "content": "Choose: dig or take it"}
+
+    forwarded = []
+
+    async def fake_handle(event):
+        forwarded.append(event)
+
+    monkeypatch.setattr(adapter, "_request", fake_request)
+    monkeypatch.setattr(adapter, "handle_message", fake_handle, raising=False)
+
+    data = {"user_id": "u-1", "user": {"id": "u-1", "username": "merlin"}}
+    await adapter._maybe_forward_reaction_answer(
+        data, message_id="m-9", channel_id="dm-1", emoji="2\u20e3"
+    )
+    await adapter._maybe_forward_reaction_answer(
+        data, message_id="m-9", channel_id="dm-1", emoji="2\u20e3"
+    )
+
+    assert len(forwarded) == 1
+    event = forwarded[0]
+    assert "[reaction answer]" in event.text
+    assert "merlin" in event.text and "2\u20e3" in event.text
+    assert "Choose: dig or take it" in event.text
+    assert event.source.chat_id == "dm-1"
+    assert event.source.chat_type == "dm"
+    assert len([f for f in fetches if f[0] == "GET"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_reaction_forward_guards(monkeypatch):
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret"})
+    )
+    adapter.bot_user_id = "bot-1"
+    adapter._allow_all_users = False
+    adapter._allowed_user_ids = {"u-1"}
+    adapter._known_channel_ids.add("dm-1")
+
+    async def fake_request(method, path, **kwargs):
+        return {"author": {"id": "bot-1", "bot": True}, "content": "prompt"}
+
+    forwarded = []
+
+    async def fake_handle(event):
+        forwarded.append(event)
+
+    monkeypatch.setattr(adapter, "_request", fake_request)
+    monkeypatch.setattr(adapter, "handle_message", fake_handle, raising=False)
+
+    data = {"user_id": "u-1", "user": {"id": "u-1", "username": "merlin"}}
+    await adapter._maybe_forward_reaction_answer(
+        {**data, "guild_id": "g-1"}, message_id="m-9", channel_id="dm-1", emoji="2\u20e3"
+    )
+    await adapter._maybe_forward_reaction_answer(
+        data, message_id="m-9", channel_id="dm-1", emoji="\u2705"
+    )
+    await adapter._maybe_forward_reaction_answer(
+        {"user_id": "u-9", "user": {"id": "u-9", "username": "stranger"}},
+        message_id="m-9",
+        channel_id="dm-1",
+        emoji="1\u20e3",
+    )
+    await adapter._maybe_forward_reaction_answer(
+        data, message_id="m-9", channel_id="chan-unknown", emoji="1\u20e3"
+    )
+
+    assert forwarded == []
+
+
+@pytest.mark.asyncio
+async def test_send_attaches_keycap_reactions_in_the_thread_it_replied_into(monkeypatch):
+    monkeypatch.delenv("FLUXER_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("FLUXER_ALLOWED_USERS", raising=False)
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "bot_token": "app.secret",
+                "allow_all_users": True,
+                "delivery_verification": False,
+            },
+        )
+    )
+    adapter._request = AsyncMock(side_effect=[{"id": "msg-ask"}, {}, {}])
+
+    result = await adapter.send(
+        "chan-1", "→ 1️⃣ re-run · 2️⃣ skip", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is True
+    calls = [(call.args[0], call.args[1]) for call in adapter._request.await_args_list]
+    assert calls[0] == ("POST", "/channels/thread-7/messages")
+    # The reactions have to land where the message is, or Fluxer reports the
+    # thread id back and the tap never resolves the ask.
+    assert all(path.startswith("/channels/thread-7/") for _, path in calls[1:])
+
+
+@pytest.mark.asyncio
+async def test_send_clarify_saves_the_thread_the_card_lives_in(monkeypatch):
+    adapter = fluxer_adapter.FluxerAdapter(
+        PlatformConfig(enabled=True, extra={"bot_token": "app.secret"})
+    )
+
+    async def fake_send(chat_id, content, reply_to=None, metadata=None):
+        # send() records where the message landed; here it landed in a thread.
+        adapter._remember_message_destination("m-1", "thread-7")
+        return fluxer_adapter.SendResult(success=True, message_id="m-1")
+
+    reacted = []
+
+    async def fake_add_reaction(chat_id, message_id, emoji):
+        reacted.append((chat_id, message_id, emoji))
+
+    monkeypatch.setattr(adapter, "send", fake_send)
+    monkeypatch.setattr(adapter, "_add_reaction", fake_add_reaction)
+
+    class NullContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    awaiting = []
+    stub = type(sys)("tools.clarify_gateway")
+    stub.mark_awaiting_text = awaiting.append
+    stub._entries = {}
+    stub._lock = NullContext()
+    tools_pkg = type(sys)("tools")
+    tools_pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.clarify_gateway", stub)
+
+    result = await adapter.send_clarify(
+        chat_id="chan-1",
+        question="Which way?",
+        choices=["dig", "you take it"],
+        clarify_id="c-1",
+        session_key="sess-1",
+        metadata=None,
+    )
+
+    assert result.success is True
+    assert {r[0] for r in reacted} == {"thread-7"}
+    actions = adapter._pending_reaction_actions
+    assert {actions[key]["channel_id"] for key in actions} == {"thread-7"}
+    assert adapter._pending_clarify_cards["c-1"]["chat_id"] == "thread-7"

@@ -1,7 +1,7 @@
 name: fluxer-platform
 label: Fluxer
 kind: platform
-version: 0.5.1
+version: 0.6.0
 description: >
   Fluxer gateway adapter for Hermes Agent. Native Fluxer integration using
   Fluxer's bot REST API for outbound messages, Gateway WebSocket events for
@@ -14,12 +14,23 @@ description: >
   buttons are deployment-dependent and approval prompts include visible slash-command
   fallback text; native slash commands are also deployment-dependent.
 author: Hermes Fluxer Plugin Contributors
+provides_hooks:
+  - pre_command
+provides_tools:
+  - flux_recall
+  - flux_search
+  - flux_members
+  - flux_audit
 requires_env:
   - name: FLUXER_BOT_TOKEN
     description: "Fluxer bot token (<applicationId>.<secret>)"
     prompt: "Fluxer bot token"
     password: true
 optional_env:
+  - name: FLUXER_TOOL_SCOPE
+    description: "Agent read-tool scope: home (default, reads restricted to the home guild) or global"
+    prompt: "Read-tool scope (home/global)"
+    password: false
   - name: FLUXER_BASE_URL
     description: "Fluxer API base URL for self-hosted instances; defaults to https://api.fluxer.app/v1"
     prompt: "Fluxer base URL"
@@ -80,13 +91,13 @@ optional_env:
     description: "Reply-reference placement: off, first (default; first split chunk only), or all (every chunk). Matches the Discord adapter's reply_to_mode"
     prompt: "Reply reference mode (off/first/all)"
     password: false
+  - name: FLUXER_OUTBOUND_EMBEDS
+    description: "Allow metadata[\"embeds\"] to send rich embeds on outbound sends/edits (true/false; default true). A build that rejects embeds disables them for the session automatically"
+    prompt: "Allow outbound rich embeds?"
+    password: false
   - name: FLUXER_THREAD_REPLIES
     description: "Post replies in a thread started from the triggering message, in every channel (true/false)"
     prompt: "Reply in threads everywhere?"
-    password: false
-  - name: FLUXER_THREAD_SESSIONS
-    description: "Fresh agent session per channel mention: the thread is created at ingest and the turn runs on the thread's own session (true/false)"
-    prompt: "New session per mention in threads?"
     password: false
   - name: FLUXER_THREAD_REPLY_CHANNELS
     description: "Comma-separated channel IDs where replies are posted in a thread started from the triggering message"
@@ -192,14 +203,26 @@ optional_env:
     description: "Optional ElevenLabs Scribe language code; empty allows autodetect"
     prompt: "ElevenLabs STT language code"
     password: false
-  - name: FLUXER_VOICE_TTS_PROVIDER
-    description: "Voice reply TTS engine: xai (streamed xAI Realtime voice, default) or hermes (Hermes-configured TTS, e.g. local piper)"
-    prompt: "Voice reply TTS provider"
-    password: false
   - name: FLUXER_VOICE_TTS_VOICE
     description: "Realtime TTS voice name used by the configured realtime voice provider"
     prompt: "Realtime TTS voice"
     password: false
+  - name: FLUXER_VOICE_KOKORO_URL
+    description: "OpenAI-compatible Kokoro base URL including /v1; required when XAI_API_KEY is absent"
+    prompt: "Kokoro TTS base URL"
+    password: false
+  - name: FLUXER_VOICE_KOKORO_VOICE
+    description: "Kokoro voice name; required when XAI_API_KEY is absent"
+    prompt: "Kokoro voice"
+    password: false
+  - name: FLUXER_VOICE_KOKORO_MODEL
+    description: "Kokoro model name (default kokoro)"
+    prompt: "Kokoro model"
+    password: false
+  - name: FLUXER_VOICE_KOKORO_API_KEY
+    description: "Optional bearer key for an authenticated Kokoro endpoint"
+    prompt: "Kokoro API key"
+    password: true
   - name: FLUXER_VOICE_CAPTURE_TIMEOUT_SECONDS
     description: "Maximum seconds to wait for a user's voice segment before timing out"
     prompt: "Voice capture timeout seconds"

@@ -356,11 +356,6 @@ async def run(args: argparse.Namespace) -> int:
                 "allow_all_users": env_truthy("FLUXER_ALLOW_ALL_USERS"),
                 "gateway_state_updates": False,
                 "voice": {"supervisor_disabled": True},
-                # This supervisor only watches VOICE_STATE_UPDATE. Without this,
-                # its adapter ingests the same mentions as the gateway's adapter
-                # and races it to create the ingest thread, so the gateway loses
-                # the create and drops the turn into the shared channel session.
-                "thread_sessions": False,
             },
         )
     )
@@ -437,7 +432,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     _preload_env_file(argv)
     args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s:%(name)s:%(message)s", stream=sys.stdout)
     for noisy_secret_logger in ("websockets", "websockets.client", "httpcore", "httpx", "urllib3"):
         logging.getLogger(noisy_secret_logger).setLevel(logging.INFO)
     return asyncio.run(run(args))

@@ -83,14 +83,35 @@ The supervisor is plugin-managed. Do not run `scripts/fluxer_voice_auto_join.py`
 | `stt_provider` | `FLUXER_VOICE_STT_PROVIDER` | `auto` | STT provider: `auto`, `local`, `groq`, `xai`, or `elevenlabs`. | Switch if language/accent/latency is poor. |
 | `stt_model` | `FLUXER_VOICE_STT_MODEL` | provider default | STT model name, e.g. `scribe_v2` for ElevenLabs. | Use smaller/faster models for low-power machines. |
 | `elevenlabs_language_code` | `FLUXER_VOICE_ELEVENLABS_LANGUAGE_CODE` | empty | Optional Scribe language code; empty means autodetect. | Set when autodetect hurts accuracy. |
-| `tts_provider` | `FLUXER_VOICE_TTS_PROVIDER` | `xai` | TTS engine for spoken replies: `xai` streams xAI Realtime voice; `hermes` synthesizes finished audio with the Hermes-configured TTS engine. | Set `hermes` to speak with Hermes's own configured voice instead of xAI Realtime. |
 | `tts_voice` | `FLUXER_VOICE_TTS_VOICE` | provider default | Realtime TTS voice name. | Change assistant voice/personality. |
 | `context_file` | `FLUXER_VOICE_CONTEXT_FILE` | empty | Optional local text context loaded by fast voice modes. | Use for deployment-local assistant identity or room instructions. Never commit personal context. |
 | `session_db` | `FLUXER_VOICE_SESSION_DB` | empty / Hermes default | Optional Hermes session DB for recall in full-brain mode. | Use only on the machine that owns that Hermes state. |
 
-#### Hermes TTS provider
+### Kokoro output without an xAI key
 
-With `tts_provider: hermes`, spoken replies are synthesized by Hermes's configured TTS engine (the `tts:` section of the Hermes config, for example a local piper voice) through the same `text_to_speech_tool` entry point Hermes itself uses, so no xAI key is required for the spoken audio. This applies wherever the loop already holds the answer text: full Hermes brain answers, auto-escalated turns, and stop or brain-mode acknowledgements in any brain mode. Fast-path turns whose answer xAI Realtime would have generated itself still run through xAI Realtime end-to-end and keep requiring the xAI key. The tradeoff is non-streaming synthesis: the loop waits for the full reply to be synthesized before publishing it (speak-after-full-synthesis), so first audio is slower than xAI Realtime's streamed voice, and barge-in interruption is not applied while a hermes reply plays.
+When `XAI_API_KEY` is absent, the STT loop uses Kokoro for speech output.
+Select `brain_provider: hermes` and a non-xAI STT provider; `auto` brain mode
+still requires xAI because its fast path uses xAI. A Hermes brain also needs
+`API_SERVER_KEY`. This does not make cloud STT keyless: explicit cloud providers
+still need their own keys. `stt_provider: local` stays local even if the host's
+global STT selection is cloud; it requires an installed local backend (or
+`HERMES_LOCAL_STT_COMMAND` in the standalone checkout). `auto` STT delegates to
+Hermes' configured selection; it does not override an explicit host selection
+or silently fall back to another cloud provider after an error.
+
+| Dashboard / YAML key | Env var | Default | Meaning |
+| --- | --- | --- | --- |
+| `kokoro_url` | `FLUXER_VOICE_KOKORO_URL` | required | OpenAI-compatible base URL, including `/v1`; the client appends `/audio/speech`. |
+| `kokoro_voice` | `FLUXER_VOICE_KOKORO_VOICE` | required | A voice offered by that service. |
+| `kokoro_model` | `FLUXER_VOICE_KOKORO_MODEL` | `kokoro` | Model sent to the service. |
+| `kokoro_api_key` | `FLUXER_VOICE_KOKORO_API_KEY` | empty | Optional bearer key for authenticated services. Keep it in the environment rather than public config. |
+
+Kokoro must return raw mono PCM16 at **24000 Hz**. Other sample rates are rejected
+at startup. The existing `timeouts.xai_seconds` and
+`timeouts.xai_first_audio_seconds` limits also apply to Kokoro: the total limit
+covers connection, headers, audio reads, and sink backpressure. Cancellation
+closes the async HTTP stream, including a stalled body read. Slow sinks apply
+backpressure without dropping chunks or growing a producer queue.
 
 ### Full Hermes brain mode
 
@@ -266,8 +287,10 @@ Check turn timing logs if enabled, then tune in this order:
 
 ### The bot keeps talking over the user
 
-Raise barge-in reliability by reducing playback echo and tuning VAD:
+Keep voice disabled until a bounded, consenting-human check succeeds. Capture and audible replies alone do not certify interruption or recovery. The 0.6.0 validation observed interruption with a shorter trigger but did not certify clean follow-up recovery; see [acceptance status](../REALTIME_VOICE.md#release-060-acceptance-status).
 
 - use headphones where possible during tests
-- raise `vad.energy_threshold` if speaker playback is triggering capture
-- raise `vad.min_segment_ms` to ignore short echo bursts
+- tune `barge_in.energy_threshold`, `barge_in.min_ms` and `barge_in.window_ms` for interruption, rather than confusing them with the normal turn-capture VAD settings
+- compare measured voiced duration with the configured duration trigger; a short stop utterance may never cross a longer trigger
+- shorter triggers respond faster but can mistake playback echo for an interruption, so verify the audible stop and the next complete answer before retaining a change
+- keep `barge_in.after_first_audio_only` enabled during proof runs so the original prompt's trailing audio cannot count as successful interruption
