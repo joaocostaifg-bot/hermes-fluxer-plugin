@@ -10,6 +10,10 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+### Maintenance
+
+- pytest now caches under `/tmp` (`cache_dir` in `pyproject.toml`) instead of writing `.pytest_cache` into the repo tree: a local-only cache dir makes two otherwise identical checkouts unequal for Hermes' plugin-manager tree hashing, which broke the shared uv workspace with duplicate workspace members.
+
 ### Added
 
 - `/new` and `/model` open their own thread per invocation, keyed on the command's own anchor: the command reply lands in a thread of its own and follow-ups continue that fresh session, instead of folding into the channel's long-lived session. Control commands (`/stop`, `/title`, `/help`, goal controls) keep their channel semantics.

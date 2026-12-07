@@ -44,6 +44,12 @@ py-modules = ["adapter", "agent_tools", "kokoro_tts", "livekit_bridge", "xai_rea
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Never write .pytest_cache into the repo tree: Hermes' plugin manager hashes
+# each enabled plugin's tree to fold identical copies across homes, and a
+# local-only cache dir keeps two otherwise identical checkouts unequal, which
+# makes their shared uv workspace fail with "Two workspace members are both
+# named hermes-fluxer-plugin".
+cache_dir = "/tmp/fluxer-platform-pytest-cache"
 
 [tool.ruff.lint]
 # Keep CI independent from Ruff's expanding default rule set. Bandit and
