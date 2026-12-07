@@ -676,6 +676,31 @@ def _is_unknown_message_error(exc: BaseException) -> bool:
     return status == 404 and ("unknown message" in body or "unknown_message" in body)
 
 
+def _is_system_message_reference_error(exc: BaseException) -> bool:
+    """True when Fluxer rejected the outbound ``message_reference`` as system.
+
+    Fluxer renders a thread's starter and slash-command invocations as system
+    messages, and answers a reply reference that names one with
+    ``400 CANNOT_REPLY_TO_SYSTEM_MESSAGE``. Like
+    :func:`_is_unknown_message_error`, that names the reference, not the
+    channel or thread the request was sent to, so the caller retries in the
+    SAME container without the reference instead of dropping the reply."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    body = str(getattr(response, "text", "") or "").lower()
+    return status == 400 and (
+        "cannot_reply_to_system_message" in body
+        or "reply to a system message" in body
+    )
+
+
+def _is_unanchorable_reference_error(exc: BaseException) -> bool:
+    """True when a rejected ``message_reference`` should be dropped and the
+    send retried in the same container: the anchor is unknown (404) or
+    unreferenceable (a system message, 400)."""
+    return _is_unknown_message_error(exc) or _is_system_message_reference_error(exc)
+
+
 def _is_body_rejection(exc: BaseException) -> bool:
     """True for an explicit 400/422: the body was refused, the request may be
     retried in reduced form. Transient failures (429/5xx/timeouts) never
@@ -2169,12 +2194,12 @@ class FluxerAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     if not (
                         reference_ok
-                        and _is_unknown_message_error(exc)
+                        and _is_unanchorable_reference_error(exc)
                         and "message_reference" in body
                     ):
                         raise
                     reference_ok = False
-                    logger.info('Fluxer message reference is unknown; retrying in the same container without it')
+                    logger.info('Fluxer message reference is unanchorable (unknown or system message); retrying in the same container without it')
                     # Rebuild rather than mutate in place: the dict was already
                     # handed to a request. Later split chunks are built from the
                     # shared payload, so the reference is dropped there too.
@@ -4234,11 +4259,11 @@ class FluxerAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     if (
                         attempt == 0
-                        and _is_unknown_message_error(exc)
+                        and _is_unanchorable_reference_error(exc)
                         and "message_reference" in payload
                     ):
                         logger.info(
-                            "Fluxer message reference %s is unknown; retrying upload in %s without it",
+                            "Fluxer message reference %s is unanchorable (unknown or system message); retrying upload in %s without it",
                             reply_to,
                             target_chat_id,
                         )
@@ -4284,7 +4309,7 @@ class FluxerAdapter(BasePlatformAdapter):
                         )
                     except Exception as fallback_exc:
                         if not (
-                            _is_unknown_message_error(fallback_exc)
+                            _is_unanchorable_reference_error(fallback_exc)
                             and "message_reference" in payload
                         ):
                             raise

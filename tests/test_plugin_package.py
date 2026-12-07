@@ -3165,6 +3165,70 @@ async def test_an_unknown_reference_retries_in_the_same_thread_without_it(monkey
     assert adapter._destination_for_message("reply-1", "chan-1") == "thread-7"
 
 
+SYSTEM_MESSAGE_BODY = (
+    '{"code":"CANNOT_REPLY_TO_SYSTEM_MESSAGE","message":"You can\'t reply to a system message."}'
+)
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_reference_retries_in_the_same_thread_without_it(monkeypatch):
+    """A reference to a system message must not cost the thread delivery.
+
+    A thread's starter and slash-command invocations are system messages in
+    Fluxer, and both answer a reply reference with 400
+    CANNOT_REPLY_TO_SYSTEM_MESSAGE. The thread is alive and the reply must land
+    in it, unlinked, instead of exhausting the retries and being dropped (the
+    shape the ``/model``-in-a-thread failure took).
+    """
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(400, SYSTEM_MESSAGE_BODY),
+            {"id": "reply-1"},
+        ]
+    )
+
+    result = await adapter.send(
+        "chan-1", "the reply", reply_to="system-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    assert result.success is True
+    assert result.message_id == "reply-1"
+    calls = adapter._request.await_args_list
+    assert [c.args for c in calls] == [
+        ("POST", "/channels/thread-7/messages"),
+        ("POST", "/channels/thread-7/messages"),
+    ]
+    assert calls[0].kwargs["json"]["message_reference"] == {"message_id": "system-msg"}
+    assert "message_reference" not in calls[1].kwargs["json"]
+    assert adapter._destination_for_message("reply-1", "chan-1") == "thread-7"
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_reference_retry_is_bounded(monkeypatch):
+    monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
+    adapter = _send_adapter()
+    adapter._request = AsyncMock(
+        side_effect=[
+            _RestStatusError(400, SYSTEM_MESSAGE_BODY),
+            _RestStatusError(400, SYSTEM_MESSAGE_BODY),
+        ]
+    )
+
+    result = await adapter.send(
+        "chan-1", "the reply", reply_to="system-msg", metadata={"thread_id": "thread-7"}
+    )
+
+    # Exactly one retry, then the failure surfaces. No loop, no parent-channel post.
+    assert result.success is False
+    assert result.retryable is True
+    assert [c.args for c in adapter._request.await_args_list] == [
+        ("POST", "/channels/thread-7/messages"),
+        ("POST", "/channels/thread-7/messages"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_an_unknown_reference_in_the_channel_retries_in_that_channel(monkeypatch):
     monkeypatch.delenv("FLUXER_THREAD_REPLIES", raising=False)
