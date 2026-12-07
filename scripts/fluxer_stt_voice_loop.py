@@ -36,9 +36,18 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 HERMES_ROOT = Path(os.getenv("HERMES_AGENT_ROOT", str(Path.home() / ".hermes" / "hermes-agent")))
-for candidate in (ROOT, HERMES_ROOT):
-    if str(candidate) not in sys.path:
-        sys.path.insert(0, str(candidate))
+# The Hermes tree must stay ahead of the plugin root. The plugin ships a
+# standalone ``tools/`` shim; on a Hermes host the agent's own ``tools`` package
+# has to win, or every transitive ``tools.<module>`` import in the agent (e.g.
+# ``tools.results``) resolves against the shim and fails. Pinning the order
+# unconditionally -- instead of inserting only what is missing -- keeps it even
+# when HERMES_ROOT is already on sys.path, where a plain "insert if missing"
+# leaves ROOT at the front.
+if str(HERMES_ROOT) in sys.path:
+    sys.path.remove(str(HERMES_ROOT))
+sys.path.insert(0, str(HERMES_ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
 
 from adapter import FluxerAdapter  # noqa: E402
 from gateway.config import PlatformConfig  # noqa: E402
@@ -58,30 +67,55 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "tools.transcription_common":
         raise
-    # The standalone plugin has no Hermes transcription_common module.
-    ELEVENLABS_STT_BASE_URL = os.getenv("ELEVENLABS_STT_BASE_URL", "https://api.elevenlabs.io/v1")
+    try:
+        # Hermes v0.23.6 moved speech constants to the speech/ package.
+        from speech.transcription.settings import ELEVENLABS_STT_BASE_URL  # noqa: E402
+    except ModuleNotFoundError:
+        # The standalone plugin has no Hermes transcription module at all.
+        ELEVENLABS_STT_BASE_URL = os.getenv("ELEVENLABS_STT_BASE_URL", "https://api.elevenlabs.io/v1")
 
-from tools.transcription_tools import (  # noqa: E402
-    _load_stt_config,
-    _transcribe_elevenlabs,
-    _transcribe_groq,
-    _transcribe_xai,
-    is_truthy_value,
-    transcribe_audio,
-)
+try:  # Location before the Hermes speech/ decomposition.
+    from tools.transcription_tools import (  # noqa: E402
+        _load_stt_config,
+        _transcribe_elevenlabs,
+        _transcribe_groq,
+        _transcribe_xai,
+        is_truthy_value,
+        transcribe_audio,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "tools.transcription_tools":
+        raise
+    # Hermes v0.23.6 split speech helpers across the speech/ package.
+    from speech.transcription.cloud import (  # noqa: E402
+        _transcribe_elevenlabs,
+        _transcribe_groq,
+        _transcribe_xai,
+    )
+    from speech.transcription.transcriber import (  # noqa: E402
+        _load_stt_config,
+        transcribe_audio,
+    )
+    from utils import is_truthy_value  # noqa: E402
 try:  # Moved out of transcription_tools in the Sep-2026 Hermes decomposition.
     from hermes_cli.config import get_env_value  # noqa: E402
     from tools.transcription_cloud import _extract_transcript_text  # noqa: E402
-except ImportError:  # Standalone plugin surface: the local shim ships both.
-    from tools.transcription_tools import _extract_transcript_text, get_env_value  # noqa: E402
+except ImportError:  # Hermes v0.23.6, or the standalone plugin shim.
+    from hermes_cli.config import get_env_value  # noqa: E402
+    from speech.transcription.cloud import _extract_transcript_text  # noqa: E402
 try:
     from tools.transcription_tools import transcribe_audio_local_fallback  # noqa: E402
 except ImportError:
-    # Older hosts must fail closed rather than silently upload local-only audio
-    # using their globally selected cloud provider.
-    def transcribe_audio_local_fallback(file_path, model=None):
-        return {"success": False, "transcript": "", "provider": "local",
-                "error": "This Hermes host does not expose a local-only STT backend"}
+    try:
+        from speech.transcription.transcriber import (  # noqa: E402
+            transcribe_audio_local_fallback,
+        )
+    except ImportError:
+        # Older hosts must fail closed rather than silently upload local-only audio
+        # using their globally selected cloud provider.
+        def transcribe_audio_local_fallback(file_path, model=None):
+            return {"success": False, "transcript": "", "provider": "local",
+                    "error": "This Hermes host does not expose a local-only STT backend"}
 
 from kokoro_tts import KokoroSpeechClient  # noqa: E402
 from xai_realtime import XAIRealtimeVoiceClient  # noqa: E402

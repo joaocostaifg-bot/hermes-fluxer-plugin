@@ -21,9 +21,18 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 HERMES_ROOT = Path(os.getenv("HERMES_AGENT_ROOT", str(Path.home() / ".hermes" / "hermes-agent")))
-for candidate in (ROOT, HERMES_ROOT):
-    if str(candidate) not in sys.path:
-        sys.path.insert(0, str(candidate))
+# The Hermes tree must stay ahead of the plugin root. The plugin ships a
+# standalone ``tools/`` shim; on a Hermes host the agent's own ``tools`` package
+# has to win, or every transitive ``tools.<module>`` import in the agent (e.g.
+# ``tools.results``) resolves against the shim and fails. Pinning the order
+# unconditionally -- instead of inserting only what is missing -- keeps it even
+# when HERMES_ROOT is already on sys.path, where a plain "insert if missing"
+# leaves ROOT at the front.
+if str(HERMES_ROOT) in sys.path:
+    sys.path.remove(str(HERMES_ROOT))
+sys.path.insert(0, str(HERMES_ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
 
 from adapter import FluxerAdapter  # noqa: E402
 from gateway.config import PlatformConfig  # noqa: E402
